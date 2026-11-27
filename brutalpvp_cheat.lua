@@ -486,7 +486,7 @@ local function getHeadAndFeet(char, hum)
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if not (head and hrp and hum) then return nil end
     local top = head.Position + Vector3.new(0, head.Size.Y * 0.5 + 0.1, 0)
-    local bottom = hrp.Position - Vector3.new(0, hum.HipHeight + hrp.Size.Y / 2, 0)
+    local bottom = hrp.Position - Vector3.new(0, hum.HipHeight, 0)
     return top, bottom
 end
 
@@ -973,30 +973,36 @@ local function updateESPFor(plr, skelDue, myPos)
         return
     end
 
-    local bbOk, bbCF, bbSZ = pcall(function() return char:GetBoundingBox() end)
-    local bodyCenter = bbOk and bbCF and bbCF.Position or root.Position
-    local charH = bbOk and bbSZ and bbSZ.Y or 5
-    local charW = bbOk and bbSZ and bbSZ.X or 2
-    local halfHeight = charH / 2
-
-    local spCenter, spCenterVis = w2vp(bodyCenter)
-    if not spCenterVis or spCenter.Z <= 0 then
+    local headTop, feetBottom = getHeadAndFeet(char, hum)
+    if not headTop then
         if espCache[plr] then hideSet(espCache[plr]) end
         return
     end
 
-    local vp = Camera.ViewportSize
-    local pps = (vp.Y / (2 * math.tan(math.rad(Camera.FieldOfView) / 2))) / spCenter.Z
-    local sY = Config.CameraStretch.Enabled and Config.CameraStretch.Y or 1
-    local sX = Config.CameraStretch.Enabled and Config.CameraStretch.X or 1
-    local height = math.max(charH * pps * sY, 4)
-    local width  = math.max(charW * pps * 0.75 * sX, 8)
+    local topSP, onScreenTop = w2vp(headTop)
+    local botSP, onScreenBot = w2vp(feetBottom)
+    if not (onScreenTop or onScreenBot) or topSP.Z < 0 then
+        if espCache[plr] then hideSet(espCache[plr]) end
+        return
+    end
+
+    local top, bottom = topSP, botSP
+    if top.Y > bottom.Y then top, bottom = bottom, top end
+    local height = bottom.Y - top.Y
+    if height < 4 then
+        if espCache[plr] then hideSet(espCache[plr]) end
+        return
+    end
+
+    local bodyCenter = (headTop + feetBottom) / 2
+    local halfHeight = (headTop - feetBottom).Magnitude / 2
 
     if not espCache[plr] then espCache[plr] = newDrawingSet() end
     local set = espCache[plr]
 
-    local cx = spCenter.X
-    local cy = spCenter.Y - height / 2
+    local width = math.max(height * 0.45, 8)
+    local cx = (top.X + bottom.X) / 2
+    local cy = top.Y
 
     set.box.Color = Config.ESP.BoxColor
     set.name.Color = Config.ESP.NameColor

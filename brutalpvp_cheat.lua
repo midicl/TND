@@ -101,6 +101,8 @@ local Config = {
         LookAtTarget      = false,
 
         StealthMode       = false,
+        MagicBullet       = false,
+        AutoShoot         = false,
     },
     Chams = {
         Enabled            = true,
@@ -259,7 +261,9 @@ local aimHeld   = false
 local fireHeld  = false
 local fovCircle = nil
 local aimStickyState    = { target = nil }
-local silentStickyState = { target = nil }
+local silentStickyState  = { target = nil }
+local autoShootState     = { target = nil }
+local autoShootLastFire  = 0
 local silentLockPos, silentLockPart = nil, nil
 local champCache = {}
 local originalFOV = Camera.FieldOfView
@@ -2672,11 +2676,16 @@ local function tryMagicBulletRewrite(args)
         if okVel and vel then aimPoint = aimPoint + vel * Config.SilentAim.Prediction end
     end
 
+    local magicMode = Config.SilentAim.MagicBullet and aimPoint
     local rewrote = false
     for i, v in ipairs(args) do
-        if typeof(v) == "Vector3" and (v - mouseHit).Magnitude <= 4 then
-            args[i] = aimPoint
-            rewrote = true
+        if typeof(v) == "Vector3" then
+            local nearMouse = (v - mouseHit).Magnitude <= 4
+            local nearLock  = magicMode and (v - aimPoint).Magnitude <= 24
+            if nearMouse or nearLock then
+                args[i] = aimPoint
+                rewrote = true
+            end
         end
     end
     return rewrote
@@ -2757,11 +2766,15 @@ local namecallOk = (not Config.SilentAim.StealthMode) and pcall(function()
                         end
                     end
                 end
-            elseif method == "FireServer" and Config.SilentAim.Method == "RemoteArgs" then
-                if math.random() * 100 <= Config.SilentAim.HitChance then
-                    local args = { ... }
-                    if tryMagicBulletRewrite(args) then
-                        return oldNamecall(self, unpack(args))
+            elseif method == "FireServer" then
+                local doRemoteArgs = Config.SilentAim.Method == "RemoteArgs"
+                local doMagicBullet = Config.SilentAim.MagicBullet and Config.SilentAim.Enabled and fireHeld and silentLockPos
+                if doRemoteArgs or doMagicBullet then
+                    if math.random() * 100 <= Config.SilentAim.HitChance then
+                        local args = { ... }
+                        if tryMagicBulletRewrite(args) then
+                            return oldNamecall(self, unpack(args))
+                        end
                     end
                 end
             end
@@ -3553,6 +3566,16 @@ SilentBox:AddToggle("SilentStealthMode", {
     Text = "Stealth Mode (no __namecall, re-exec to apply)", Default = Config.SilentAim.StealthMode,
     Callback = function(v) Config.SilentAim.StealthMode = v end,
 })
+SilentBox:AddToggle("SilentMagicBullet", {
+    Text = "Magic Bullet (redirect FireServer hit to head)",
+    Default = Config.SilentAim.MagicBullet,
+    Callback = function(v) Config.SilentAim.MagicBullet = v end,
+})
+SilentBox:AddToggle("SilentAutoShoot", {
+    Text = "Auto Shoot (fires when target visible, no mouse click)",
+    Default = Config.SilentAim.AutoShoot,
+    Callback = function(v) Config.SilentAim.AutoShoot = v end,
+})
 
 SilentBox:AddLabel("Fire Key"):AddKeyPicker("SilentKey", {
     Default = "MB1", Mode = "Hold", Text = "Fire Key",
@@ -3918,6 +3941,33 @@ local function safeStep(name, fn)
     end
 end
 
+local function updateAutoShoot()
+    if not (Config.SilentAim.AutoShoot and Config.SilentAim.Enabled) then return end
+    if Library and Library.Toggled then return end
+
+    local mouseCenter = Vector2.new(LocalMouse.X, LocalMouse.Y)
+    local _, pos, part = pickOrKeepTarget(
+        autoShootState, Config.SilentAim.FOV, Config.SilentAim.TargetPart,
+        Config.SilentAim.StickyAim, true, mouseCenter
+    )
+
+    if not pos then return end
+
+    local now = tick()
+    if now - autoShootLastFire < 0.1 then return end
+    autoShootLastFire = now
+
+    silentLockPos  = pos
+    silentLockPart = part
+    fireHeld       = true
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+end
+
 local _renderFrame = 0
 local mainRenderConn = RunService.RenderStepped:Connect(function()
     _renderFrame = _renderFrame + 1
@@ -3927,6 +3977,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
     safeStep("updateCameraFOV", updateCameraFOV)
     safeStep("updateAimbot", updateAimbot)
     safeStep("updateSilentAim", updateSilentAim)
+    safeStep("updateAutoShoot", updateAutoShoot)
     safeStep("updateFlight", updateFlight)
     safeStep("updateCameraStretch", updateCameraStretch)
 

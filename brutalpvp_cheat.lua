@@ -447,15 +447,6 @@ end
 
 local function w2vp(worldPos)
     local sp, vis = Camera:WorldToViewportPoint(worldPos)
-    if Config.CameraStretch.Enabled and vis then
-        local vp = Camera.ViewportSize
-        local cx, cy = vp.X * 0.5, vp.Y * 0.5
-        sp = Vector3.new(
-            cx + (sp.X - cx) * Config.CameraStretch.X,
-            cy + (sp.Y - cy) * Config.CameraStretch.Y,
-            sp.Z
-        )
-    end
     return sp, vis
 end
 

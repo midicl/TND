@@ -27,6 +27,7 @@ local Config = {
         TracerPosition = "Bottom",
         Name         = true,
         Health       = true,
+        HealthBar    = true,
         Distance     = true,
         TeamCheck    = false,
         MaxDistance  = 1200,
@@ -445,7 +446,7 @@ local function getTracerOrigin()
 end
 
 local function w2vp(worldPos)
-    local sp, vis = Camera:WorldToScreenPoint(worldPos)
+    local sp, vis = Camera:WorldToViewportPoint(worldPos)
     if Config.CameraStretch.Enabled and vis then
         local vp = Camera.ViewportSize
         local cx, cy = vp.X * 0.5, vp.Y * 0.5
@@ -538,10 +539,20 @@ local function newDrawingSet()
     dist.Font = ESP_FONT
     dist.Visible = false
 
-    return { box = box, name = name, hp = hp, dist = dist }
+    local hpBarBg = Drawing.new("Square")
+    hpBarBg.Filled = true
+    hpBarBg.Color = Color3.fromRGB(0, 0, 0)
+    hpBarBg.Transparency = 0.5
+    hpBarBg.Visible = false
+
+    local hpBar = Drawing.new("Square")
+    hpBar.Filled = true
+    hpBar.Visible = false
+
+    return { box = box, name = name, hp = hp, dist = dist, hpBarBg = hpBarBg, hpBar = hpBar }
 end
 
-local DRAWING_KEYS = { box = true, name = true, hp = true, dist = true, tracer = true }
+local DRAWING_KEYS = { box = true, name = true, hp = true, dist = true, tracer = true, hpBarBg = true, hpBar = true }
 local LINE_ARRAY_KEYS = { box3d = true, skel = true, chinaHat = true }
 
 local function ensureBox3D(set)
@@ -962,35 +973,28 @@ local function updateESPFor(plr, skelDue, myPos)
         return
     end
 
-    local headTop, feetBottom = getHeadAndFeet(char, hum)
-    if not headTop then
+    local bbOk, bbCF, bbSZ = pcall(function() return char:GetBoundingBox() end)
+    local bodyCenter = bbOk and bbCF and bbCF.Position or root.Position
+    local charH = bbOk and bbSZ and bbSZ.Y or 5
+    local charW = bbOk and bbSZ and bbSZ.X or 2
+    local halfHeight = charH / 2
+
+    local spCenter, spCenterVis = w2vp(bodyCenter)
+    if not spCenterVis or spCenter.Z <= 0 then
         if espCache[plr] then hideSet(espCache[plr]) end
         return
     end
 
-    local topSP, onScreenTop = w2vp(headTop)
-    local botSP, onScreenBot = w2vp(feetBottom)
-    if not (onScreenTop or onScreenBot) or topSP.Z < 0 then
-        if espCache[plr] then hideSet(espCache[plr]) end
-        return
-    end
-
-    local top, bottom = topSP, botSP
-    if top.Y > bottom.Y then top, bottom = bottom, top end
-    local height = bottom.Y - top.Y
-    if height < 4 then
-        if espCache[plr] then hideSet(espCache[plr]) end
-        return
-    end
-
-    local bodyCenter = (headTop + feetBottom) / 2
-    local halfHeight = (headTop - feetBottom).Magnitude / 2
+    local vp = Camera.ViewportSize
+    local pps = (vp.Y / (2 * math.tan(math.rad(Camera.FieldOfView) / 2))) / spCenter.Z
+    local height = math.max(charH * pps, 4)
+    local width  = math.max(charW * pps * 0.75, 8)
 
     if not espCache[plr] then espCache[plr] = newDrawingSet() end
     local set = espCache[plr]
 
-    local width = math.max(height * 0.4, 8)
-    local cx, cy = (top.X + bottom.X) / 2, top.Y
+    local cx = spCenter.X
+    local cy = spCenter.Y - height / 2
 
     set.box.Color = Config.ESP.BoxColor
     set.name.Color = Config.ESP.NameColor
@@ -1128,6 +1132,26 @@ local function updateESPFor(plr, skelDue, myPos)
         set.tracer.Visible = true
     elseif set.tracer then
         set.tracer.Visible = false
+    end
+
+    if Config.ESP.HealthBar then
+        local hpPct  = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        local barW   = math.max(math.floor(width * 0.12), 3)
+        local barX   = cx - width / 2 - barW - 2
+        local barH   = height * hpPct
+        local barY   = cy + (height - barH)
+        local r      = math.floor(255 * math.min(1, 2 - hpPct * 2))
+        local g      = math.floor(255 * math.min(1, hpPct * 2))
+        set.hpBarBg.Size     = Vector2.new(barW, height)
+        set.hpBarBg.Position = Vector2.new(barX, cy)
+        set.hpBarBg.Visible  = true
+        set.hpBar.Size       = Vector2.new(barW, math.max(barH, 1))
+        set.hpBar.Position   = Vector2.new(barX, barY)
+        set.hpBar.Color      = Color3.fromRGB(r, g, 0)
+        set.hpBar.Visible    = true
+    else
+        set.hpBarBg.Visible = false
+        set.hpBar.Visible   = false
     end
 
     local textScale = math.clamp(height / 200, 0.05, 1.3)
@@ -3133,6 +3157,10 @@ ESPBox:AddToggle("ESPName", {
 ESPBox:AddToggle("ESPHealth", {
     Text = "Health", Default = Config.ESP.Health,
     Callback = function(v) Config.ESP.Health = v end,
+})
+ESPBox:AddToggle("ESPHealthBar", {
+    Text = "Health Bar", Default = Config.ESP.HealthBar,
+    Callback = function(v) Config.ESP.HealthBar = v end,
 })
 ESPBox:AddToggle("ESPDistance", {
     Text = "Distance", Default = Config.ESP.Distance,

@@ -15,6 +15,7 @@ local Camera           = workspace.CurrentCamera
 local cachedPlayers = Players:GetPlayers()
 local LocalPlayer      = Players.LocalPlayer
 local LocalMouse       = LocalPlayer:GetMouse()
+local isMobile         = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
 
 local Config = {
     ESP = {
@@ -2909,6 +2910,46 @@ local Window = Library:CreateWindow({
     MenuFadeTime = 0.2,
 })
 
+if isMobile then
+    task.defer(function()
+        local libGui = rawget(Library, "GUI") or rawget(Library, "Gui")
+        if libGui then
+            for _, child in ipairs(libGui:GetChildren()) do
+                if child:IsA("Frame") then
+                    local existing = child:FindFirstChildOfClass("UIScale")
+                    local s = existing or Instance.new("UIScale")
+                    s.Scale = 0.62
+                    if not existing then s.Parent = child end
+                    break
+                end
+            end
+        end
+
+        UserInputService.TouchStarted:Connect(function(touch, processed)
+            if processed then return end
+            local gui = game:GetService("Players").LocalPlayer.PlayerGui
+            local objs = game:GetService("CoreGui"):GetGuiObjectsAtPosition(touch.Position.X, touch.Position.Y)
+            for _, obj in ipairs(objs) do
+                if obj:IsA("GuiButton") then
+                    obj:FireButton1Down()
+                elseif obj:IsA("TextBox") then
+                    obj:CaptureFocus()
+                end
+            end
+        end)
+
+        UserInputService.TouchEnded:Connect(function(touch, processed)
+            if processed then return end
+            local objs = game:GetService("CoreGui"):GetGuiObjectsAtPosition(touch.Position.X, touch.Position.Y)
+            for _, obj in ipairs(objs) do
+                if obj:IsA("GuiButton") then
+                    obj:FireButton1Up()
+                end
+            end
+        end)
+    end)
+end
+
 local Tabs = {
     Visuals  = Window:AddTab("Visuals"),
     Combat   = Window:AddTab("Combat"),
@@ -3767,7 +3808,6 @@ end
 Library:SetWatermarkVisibility(false)
 
 local mobileGui
-local isMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
 if isMobile then
     pcall(function()
         mobileGui = Instance.new("ScreenGui")

@@ -987,8 +987,10 @@ local function updateESPFor(plr, skelDue, myPos)
 
     local vp = Camera.ViewportSize
     local pps = (vp.Y / (2 * math.tan(math.rad(Camera.FieldOfView) / 2))) / spCenter.Z
-    local height = math.max(charH * pps, 4)
-    local width  = math.max(charW * pps * 0.75, 8)
+    local sY = Config.CameraStretch.Enabled and Config.CameraStretch.Y or 1
+    local sX = Config.CameraStretch.Enabled and Config.CameraStretch.X or 1
+    local height = math.max(charH * pps * sY, 4)
+    local width  = math.max(charW * pps * 0.75 * sX, 8)
 
     if not espCache[plr] then espCache[plr] = newDrawingSet() end
     local set = espCache[plr]

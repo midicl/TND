@@ -445,7 +445,7 @@ local function getTracerOrigin()
 end
 
 local function w2vp(worldPos)
-    local sp, vis = Camera:WorldToViewportPoint(worldPos)
+    local sp, vis = Camera:WorldToScreenPoint(worldPos)
     if Config.CameraStretch.Enabled and vis then
         local vp = Camera.ViewportSize
         local cx, cy = vp.X * 0.5, vp.Y * 0.5

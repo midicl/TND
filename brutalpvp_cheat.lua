@@ -704,7 +704,7 @@ resolvedCaches.Config= {
         FillColor         = Color3.fromRGB(255, 255, 255),
         FillGradientColor = Color3.fromRGB(0, 85, 255),
 
-        StickyAim     = true,
+        StickyAim     = false,
         VisibleCheck  = false,
         LookAtTarget  = false,
         TeamCheck     = false,
@@ -714,7 +714,7 @@ resolvedCaches.Config= {
         Enabled      = false,
         AlwaysOn     = false,
         TargetPart   = "Head",
-        StickyAim    = true,
+        StickyAim    = false,
         VisibleCheck = false,
         FOV           = 400,
         Range         = 1000,
@@ -773,6 +773,7 @@ resolvedCaches.Config= {
         ForceThirdPerson   = false,
         ThirdPersonDistance= 3.5,
         HideViewmodel      = true,
+        ShiftLock          = true,
     },
     Crosshair = {
         Enabled      = false,
@@ -2596,6 +2597,13 @@ local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requir
         end
     end
 
+    -- A large aim-point jump means the user deliberately turned/moved to a
+    -- different opponent. Drop the old lock instead of dragging it along.
+    if state.lastCenter and (aimCenter - state.lastCenter).Magnitude > 80 then
+        state.target = nil
+    end
+    state.lastCenter = aimCenter
+
     if not stickyEnabled then
         state.target = nil
         return best, bestPos, bestPart
@@ -2605,17 +2613,25 @@ local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requir
         local plr = state.target
         local stillValid = plr.Parent and isAlive(plr) and not sameTeamCombat(plr)
         local stickyChar = stillValid and getCharacterOf(plr)
+        local stickyHum = stickyChar and stickyChar:FindFirstChildOfClass("Humanoid", true)
+        if stickyHum then
+            local okHp, hp = pcall(function() return stickyHum.Health end)
+            if okHp and type(hp) == "number" and hp <= 0 then stillValid = false end
+        end
         local part = stickyChar and resolvedCaches.getTargetPartFor(stickyChar, partName, useClosestPart, aimCenter)
 
-        if part then
+        if stillValid and part then
             local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
             if okProj and onScreen and screenPos.Z >= 0 then
                 local curDist = screenDistance(Vector2.new(screenPos.X, screenPos.Y), aimCenter)
-                -- Sticky only holds while the target is still inside the FOV
-                -- and not meaningfully worse than another candidate. A small
-                -- margin stops flicker when two players overlap.
-                if curDist <= fovLimit and (not best or curDist <= bestDist + 6) then
-                    if not requireVisible or isTargetVisible(resolvedCaches.Camera.CFrame.Position, part.Position, stickyChar) then
+                -- Sticky must actually be the closest target now. A 1px grace
+                -- zone only prevents flicker when two players overlap; it must
+                -- never hold a dead/covered target while a new one is closer.
+                if curDist <= fovLimit and (not best or curDist <= bestDist + 1) then
+                    local okVisible = not requireVisible or isTargetVisible(
+                        resolvedCaches.Camera.CFrame.Position, part.Position, stickyChar
+                    )
+                    if okVisible then
                         return plr, part.Position, part
                     end
                 end
@@ -2697,31 +2713,32 @@ function resolvedCaches.displayCombatTarget(useCombatLock)
 end
 
 resolvedCaches.TI= {
-    frame = nil, backdrop = nil, accent = nil, sideAccent = nil, divider = nil,
+    frame = nil, inner = nil, accent = nil, headerLabel = nil,
     imageFrame = nil, image = nil, nameLabel = nil, healthLabel = nil,
     healthNumberLabel = nil, distanceLabel = nil, visibleLabel = nil,
     sourceLabel = nil, statusDot = nil, healthBg = nil, healthFill = nil,
     cachedUserId = nil,
 }
 
--- Built with Linoria Library primitives so the HUD follows the menu theme.
+-- Mirrors Linoria's groupbox exactly: square inset frames, accent highlight,
+-- plain themed labels. No custom rounded cards or translucent backdrops.
 local function ensureTargetInfoPanel()
     local ti = resolvedCaches.TI
     local lib = resolvedCaches.Library
     if not lib then return end
 
-    local complete = ti.frame and ti.frame.Parent and ti.backdrop and ti.accent
-        and ti.sideAccent and ti.divider and ti.imageFrame and ti.image
-        and ti.nameLabel and ti.healthLabel and ti.healthNumberLabel
-        and ti.distanceLabel and ti.visibleLabel and ti.sourceLabel
-        and ti.statusDot and ti.healthFill and ti.healthBg
+    local complete = ti.frame and ti.frame.Parent and ti.inner and ti.accent
+        and ti.headerLabel and ti.imageFrame and ti.image and ti.nameLabel
+        and ti.healthLabel and ti.healthNumberLabel and ti.distanceLabel
+        and ti.visibleLabel and ti.sourceLabel and ti.statusDot
+        and ti.healthBg and ti.healthFill
     if complete then return end
 
     -- A partially created panel used to leave nil labels behind, which threw
     -- "attempt to call a nil value" on the next render update. Rebuild the
     -- whole card and drop the old Linoria registry entries with it.
     local oldParts = {
-        ti.frame, ti.backdrop, ti.accent, ti.sideAccent, ti.divider,
+        ti.frame, ti.inner, ti.accent, ti.headerLabel,
         ti.imageFrame, ti.image, ti.nameLabel, ti.healthLabel,
         ti.healthNumberLabel, ti.distanceLabel, ti.visibleLabel,
         ti.sourceLabel, ti.statusDot, ti.healthBg, ti.healthFill,
@@ -2734,75 +2751,74 @@ local function ensureTargetInfoPanel()
             end)
         end
     end
-    ti.frame, ti.backdrop, ti.accent, ti.sideAccent, ti.divider = nil, nil, nil, nil, nil
+    ti.frame, ti.inner, ti.accent, ti.headerLabel = nil, nil, nil, nil
     ti.imageFrame, ti.image, ti.nameLabel, ti.healthLabel = nil, nil, nil, nil
     ti.healthNumberLabel, ti.distanceLabel, ti.visibleLabel = nil, nil, nil
     ti.sourceLabel, ti.statusDot, ti.healthBg, ti.healthFill = nil, nil, nil, nil
     ti.cachedUserId = nil
 
-    local accent = lib.AccentColor or Color3.fromRGB(115, 138, 255)
-    local CARD_W, CARD_H = 288, 120
-    local BAR_W = 156
+    local CARD_W, CARD_H = 300, 116
+    local BAR_W = 220
 
-    local function addCorner(inst, radius)
-        pcall(function()
-            lib:Create('UICorner', {
-                CornerRadius = UDim.new(0, radius),
-                Parent = inst,
-            })
-        end)
-    end
-
+    -- Outer BoxOuter / inner BoxInner, copied from Linoria's AddGroupbox.
     ti.frame = lib:Create('Frame', {
         Size = UDim2.fromOffset(CARD_W, CARD_H),
-        Position = UDim2.new(0.5, -CARD_W / 2, 1, -146),
-        BackgroundColor3 = lib.MainColor,
+        Position = UDim2.new(0.5, -CARD_W / 2, 1, -136),
+        BackgroundColor3 = lib.BackgroundColor,
         BorderColor3 = lib.OutlineColor,
+        BorderMode = Enum.BorderMode.Inset,
         BorderSizePixel = 1,
         Visible = false,
         ZIndex = 90,
         Parent = lib.ScreenGui,
     })
-    addCorner(ti.frame, 5)
 
-    ti.backdrop = lib:Create('Frame', {
-        Size = UDim2.new(1, -8, 1, -8),
-        Position = UDim2.fromOffset(4, 4),
+    ti.inner = lib:Create('Frame', {
+        Size = UDim2.new(1, -2, 1, -2),
+        Position = UDim2.fromOffset(1, 1),
         BackgroundColor3 = lib.BackgroundColor,
-        BackgroundTransparency = 0.35,
-        BorderSizePixel = 0,
+        BorderColor3 = Color3.new(0, 0, 0),
+        BorderSizePixel = 1,
         ZIndex = 91,
         Parent = ti.frame,
     })
-    addCorner(ti.backdrop, 4)
 
     ti.accent = lib:Create('Frame', {
-        Size = UDim2.new(1, 0, 0, 3),
-        BackgroundColor3 = accent,
+        Size = UDim2.new(1, 0, 0, 2),
+        BackgroundColor3 = lib.AccentColor,
         BorderSizePixel = 0,
-        ZIndex = 95,
-        Parent = ti.frame,
+        ZIndex = 92,
+        Parent = ti.inner,
     })
 
-    ti.sideAccent = lib:Create('Frame', {
-        Size = UDim2.fromOffset(3, CARD_H - 6),
-        Position = UDim2.fromOffset(0, 3),
-        BackgroundColor3 = accent,
-        BorderSizePixel = 0,
-        ZIndex = 95,
-        Parent = ti.frame,
+    ti.headerLabel = lib:CreateLabel({
+        Size = UDim2.new(1, 0, 0, 18),
+        Position = UDim2.fromOffset(4, 2),
+        Text = "TARGET INFO",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 14,
+        ZIndex = 92,
+        Parent = ti.inner,
+    }, true)
+
+    local content = lib:Create('Frame', {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(4, 20),
+        Size = UDim2.new(1, -4, 1, -20),
+        ZIndex = 1,
+        Parent = ti.inner,
     })
 
     ti.imageFrame = lib:Create('Frame', {
-        Size = UDim2.fromOffset(92, 92),
-        Position = UDim2.fromOffset(12, 17),
+        Size = UDim2.fromOffset(64, 64),
+        Position = UDim2.fromOffset(0, 0),
         BackgroundColor3 = lib.BackgroundColor,
         BorderColor3 = lib.OutlineColor,
+        BorderMode = Enum.BorderMode.Inset,
         BorderSizePixel = 1,
         ZIndex = 92,
-        Parent = ti.frame,
+        Parent = content,
     })
-    addCorner(ti.imageFrame, 4)
 
     ti.image = lib:Create('ImageLabel', {
         Size = UDim2.new(1, -4, 1, -4),
@@ -2814,123 +2830,107 @@ local function ensureTargetInfoPanel()
         ZIndex = 93,
         Parent = ti.imageFrame,
     })
-    addCorner(ti.image, 3)
 
     ti.nameLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(156, 22),
-        Position = UDim2.fromOffset(116, 16),
+        Size = UDim2.fromOffset(224, 20),
+        Position = UDim2.fromOffset(72, 0),
         TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 16,
-        ZIndex = 94,
-        Parent = ti.frame,
+        TextSize = 14,
+        ZIndex = 92,
+        Parent = content,
     }, true)
 
     ti.sourceLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(156, 15),
-        Position = UDim2.fromOffset(116, 37),
+        Size = UDim2.fromOffset(224, 15),
+        Position = UDim2.fromOffset(72, 18),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextSize = 11,
-        ZIndex = 94,
-        Parent = ti.frame,
+        ZIndex = 92,
+        Parent = content,
     }, true)
     pcall(function()
         local reg = lib.RegistryMap and lib.RegistryMap[ti.sourceLabel]
         if reg and reg.Properties then reg.Properties.TextColor3 = 'AccentColor' end
     end)
 
-    ti.divider = lib:Create('Frame', {
-        Size = UDim2.fromOffset(156, 1),
-        Position = UDim2.fromOffset(116, 56),
-        BackgroundColor3 = lib.OutlineColor,
-        BackgroundTransparency = 0.45,
-        BorderSizePixel = 0,
-        ZIndex = 94,
-        Parent = ti.frame,
-    })
-
-    ti.distanceLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(72, 16),
-        Position = UDim2.fromOffset(116, 61),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 12,
-        ZIndex = 94,
-        Parent = ti.frame,
-    }, true)
-
-    ti.statusDot = lib:Create('Frame', {
-        Size = UDim2.fromOffset(6, 6),
-        Position = UDim2.fromOffset(190, 64),
-        BackgroundColor3 = Color3.fromRGB(80, 220, 120),
-        BorderSizePixel = 0,
-        ZIndex = 95,
-        Parent = ti.frame,
-    })
-    addCorner(ti.statusDot, 3)
-
-    ti.visibleLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(82, 16),
-        Position = UDim2.fromOffset(201, 61),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 11,
-        ZIndex = 94,
-        Parent = ti.frame,
-    }, true)
-    -- Status color is driven by line of sight, so it must not be overwritten
-    -- by a theme refresh.
-    pcall(function() if lib.RemoveFromRegistry then lib:RemoveFromRegistry(ti.visibleLabel) end end)
-
     ti.healthLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(156, 15),
-        Position = UDim2.fromOffset(116, 78),
+        Size = UDim2.fromOffset(224, 14),
+        Position = UDim2.fromOffset(72, 38),
         Text = "HEALTH",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextSize = 11,
-        ZIndex = 94,
-        Parent = ti.frame,
+        ZIndex = 92,
+        Parent = content,
     }, true)
 
     ti.healthBg = lib:Create('Frame', {
         Size = UDim2.fromOffset(BAR_W, 14),
-        Position = UDim2.fromOffset(116, 95),
+        Position = UDim2.fromOffset(72, 52),
         BackgroundColor3 = lib.BackgroundColor,
         BackgroundTransparency = 0.2,
         BorderColor3 = lib.OutlineColor,
         BorderSizePixel = 1,
-        ZIndex = 94,
-        Parent = ti.frame,
+        ZIndex = 92,
+        Parent = content,
     })
-    addCorner(ti.healthBg, 3)
 
     ti.healthFill = lib:Create('Frame', {
         Size = UDim2.fromOffset(BAR_W, 14),
-        Position = UDim2.fromOffset(116, 95),
+        Position = UDim2.fromOffset(72, 52),
         BackgroundColor3 = Color3.fromRGB(80, 220, 120),
         BorderSizePixel = 0,
-        ZIndex = 95,
-        Parent = ti.frame,
+        ZIndex = 93,
+        Parent = content,
     })
-    addCorner(ti.healthFill, 3)
 
     ti.healthNumberLabel = lib:CreateLabel({
         Size = UDim2.fromOffset(BAR_W, 14),
-        Position = UDim2.fromOffset(116, 95),
+        Position = UDim2.fromOffset(72, 52),
         Text = "100 / 100",
         TextXAlignment = Enum.TextXAlignment.Center,
         TextYAlignment = Enum.TextYAlignment.Center,
         TextSize = 11,
         TextStrokeTransparency = 0.35,
         BackgroundTransparency = 1,
-        ZIndex = 96,
-        Parent = ti.frame,
+        ZIndex = 94,
+        Parent = content,
     }, true)
 
-    pcall(function() lib:AddToRegistry(ti.frame, { BackgroundColor3 = 'MainColor', BorderColor3 = 'OutlineColor' }, true) end)
-    pcall(function() lib:AddToRegistry(ti.backdrop, { BackgroundColor3 = 'BackgroundColor' }, true) end)
+    ti.distanceLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(110, 15),
+        Position = UDim2.fromOffset(0, 76),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 92,
+        Parent = content,
+    }, true)
+
+    ti.statusDot = lib:Create('Frame', {
+        Size = UDim2.fromOffset(6, 6),
+        Position = UDim2.fromOffset(114, 79),
+        BackgroundColor3 = Color3.fromRGB(80, 220, 120),
+        BorderSizePixel = 0,
+        ZIndex = 93,
+        Parent = content,
+    })
+
+    ti.visibleLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(100, 15),
+        Position = UDim2.fromOffset(124, 76),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 92,
+        Parent = content,
+    }, true)
+    -- Status color is driven by line of sight, so it must not be overwritten
+    -- by a theme refresh.
+    pcall(function() if lib.RemoveFromRegistry then lib:RemoveFromRegistry(ti.visibleLabel) end end)
+
+    pcall(function() lib:AddToRegistry(ti.frame, { BackgroundColor3 = 'BackgroundColor', BorderColor3 = 'OutlineColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.inner, { BackgroundColor3 = 'BackgroundColor' }, true) end)
     pcall(function() lib:AddToRegistry(ti.accent, { BackgroundColor3 = 'AccentColor' }, true) end)
-    pcall(function() lib:AddToRegistry(ti.sideAccent, { BackgroundColor3 = 'AccentColor' }, true) end)
     pcall(function() lib:AddToRegistry(ti.imageFrame, { BackgroundColor3 = 'BackgroundColor', BorderColor3 = 'OutlineColor' }, true) end)
     pcall(function() lib:AddToRegistry(ti.image, { BackgroundColor3 = 'BackgroundColor' }, true) end)
-    pcall(function() lib:AddToRegistry(ti.divider, { BackgroundColor3 = 'OutlineColor' }, true) end)
     pcall(function() lib:AddToRegistry(ti.healthBg, { BackgroundColor3 = 'BackgroundColor', BorderColor3 = 'OutlineColor' }, true) end)
 end
 
@@ -3002,7 +3002,7 @@ local function updateTargetInfoPanel()
     ti.healthLabel.Text = "HEALTH"
     ti.healthNumberLabel.Text = hpText
 
-    ti.healthFill.Size = UDim2.fromOffset(math.max(1, 156 * ratio), 14)
+    ti.healthFill.Size = UDim2.fromOffset(math.max(1, 220 * ratio), 14)
     ti.healthFill.BackgroundColor3 = ratio > 0.6
         and Color3.fromRGB(80, 220, 120)
         or (ratio > 0.3 and Color3.fromRGB(245, 190, 70) or Color3.fromRGB(235, 75, 75))
@@ -3091,8 +3091,16 @@ local function restoreThirdPersonState(state)
             if saved.transparency ~= nil then inst.Transparency = saved.transparency end
         end)
     end
+    for key, value in next, state.playerCamera or {} do
+        pcall(function() resolvedCaches.LocalPlayer[key] = value end)
+    end
+    if state.mouseBehavior ~= nil then
+        pcall(function() resolvedCaches.UserInputService.MouseBehavior = state.mouseBehavior end)
+    end
     state.viewParts = nil
     state.charParts = nil
+    state.playerCamera = nil
+    state.mouseBehavior = nil
 end
 
 local function captureThirdPersonState(char, state)
@@ -3199,11 +3207,19 @@ local function updateForceThirdPerson()
         local okType, cameraType = pcall(function() return resolvedCaches.Camera.CameraType end)
         local okSubject, subject = pcall(function() return resolvedCaches.Camera.CameraSubject end)
         local okOffset, offset = pcall(function() return hum.CameraOffset end)
+        local playerCamera = {}
+        for _, key in ipairs({ "CameraMode", "CameraMaxZoomDistance", "CameraMinZoomDistance" }) do
+            local ok, value = pcall(function() return resolvedCaches.LocalPlayer[key] end)
+            if ok then playerCamera[key] = value end
+        end
+        local okMouse, mouseBehavior = pcall(function() return resolvedCaches.UserInputService.MouseBehavior end)
         state = {
             hum = hum,
             cameraType = okType and cameraType or Enum.CameraType.Custom,
             subject = okSubject and subject or nil,
             offset = okOffset and offset or Vector3.new(0, 0, 0),
+            playerCamera = playerCamera,
+            mouseBehavior = okMouse and mouseBehavior or nil,
             viewParts = setmetatable({}, { __mode = 'k' }),
             charParts = setmetatable({}, { __mode = 'k' }),
             nextScan = 0,
@@ -3224,6 +3240,25 @@ local function updateForceThirdPerson()
         local wanted = Vector3.new(0, 0, distance)
         if hum.CameraOffset ~= wanted then hum.CameraOffset = wanted end
     end)
+
+    -- Unlock the player's camera the same way the supplied snippet does. Then
+    -- lock the pointer to center so looking around behaves like shift lock and
+    -- the mouse does not have to be dragged across the screen to turn.
+    pcall(function()
+        local player = resolvedCaches.LocalPlayer
+        player.CameraMaxZoomDistance = 99999
+        player.CameraMode = Enum.CameraMode.Classic
+        player.CameraMinZoomDistance = 0
+    end)
+    if cfg.ShiftLock then
+        pcall(function()
+            if resolvedCaches.UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+                resolvedCaches.UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+            end
+        end)
+    elseif state.mouseBehavior ~= nil then
+        pcall(function() resolvedCaches.UserInputService.MouseBehavior = state.mouseBehavior end)
+    end
 
     captureThirdPersonState(char, state)
     applyThirdPersonVisibility(char, state, cfg.HideViewmodel ~= false)
@@ -6080,7 +6115,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v21"
+    local MARKER = "TND SILENT FIX v22"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -6833,7 +6868,7 @@ resolvedCaches.CameraBox:AddToggle("CameraForceThirdPerson", {
     Text = "Force Third Person", Default = resolvedCaches.Config.Camera.ForceThirdPerson,
     Callback = function(v)
         resolvedCaches.Config.Camera.ForceThirdPerson = v
-        sv({"CameraThirdPersonDistance","CameraHideViewmodel"}, v)
+        sv({"CameraThirdPersonDistance","CameraHideViewmodel","CameraShiftLock"}, v)
         pcall(updateForceThirdPerson)
     end,
 })
@@ -6846,6 +6881,13 @@ resolvedCaches.CameraBox:AddToggle("CameraHideViewmodel", {
     Text = "Hide First Person Hands", Default = resolvedCaches.Config.Camera.HideViewmodel,
     Callback = function(v)
         resolvedCaches.Config.Camera.HideViewmodel = v
+        pcall(updateForceThirdPerson)
+    end,
+})
+resolvedCaches.CameraBox:AddToggle("CameraShiftLock", {
+    Text = "Shift Lock View", Default = resolvedCaches.Config.Camera.ShiftLock,
+    Callback = function(v)
+        resolvedCaches.Config.Camera.ShiftLock = v
         pcall(updateForceThirdPerson)
     end,
 })

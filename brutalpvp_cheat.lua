@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v9 | built-in fire, no debug logs, FOV fill/gradient")
+resolvedCaches.loadLog("boot | TND SILENT FIX v11 | built-in fire, no debug logs, Jailbird fire fix")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -43,6 +43,95 @@ resolvedCaches.loadLibrarySource = function()
     -- no-op drawing object and stop hiding the system cursor.
     src = string.gsub(src, "Drawing%.new%('Triangle'%)", "fakeDrawing()")
     src = string.gsub(src, "InputService%.MouseIconEnabled = false;", "-- touch UI: leave cursor state alone")
+
+    -- Dropdowns were closing instantly on touch: the global "clicked outside"
+    -- handler treated the same tap that opened the list as an outside click.
+    src = string.gsub(src,
+        "local AbsPos, AbsSize = ListOuter%.AbsolutePosition, ListOuter%.AbsoluteSize;",
+        "if Input.UserInputType == Enum.UserInputType.Touch then return end;\n                local AbsPos, AbsSize = ListOuter.AbsolutePosition, ListOuter.AbsoluteSize;", 1)
+
+    -- Use real absolute size so dropdown lists line up with the scaled menu.
+    src = string.gsub(src,
+        "DropdownOuter%.AbsolutePosition%.Y %+ DropdownOuter%.Size%.Y%.Offset %+ 1",
+        "DropdownOuter.AbsolutePosition.Y + DropdownOuter.AbsoluteSize.Y + 1", 1)
+
+    -- Make dropdown option labels receive touch input directly.
+    src = string.gsub(src,
+        "local ButtonLabel = Library:CreateLabel%(%{%s*Active = false;%s*Size = UDim2%.new%(1, %-6, 1, 0%);%s*Position = UDim2%.new%(0, 6, 0, 0%);%s*TextSize = 14;%s*Text = Value;",
+        "local ButtonLabel = Library:CreateLabel({\n                    Active = true;\n                    Size = UDim2.new(1, -6, 1, 0);\n                    Position = UDim2.new(0, 6, 0, 0);\n                    TextSize = 14;\n                    Text = Value;", 1)
+
+    -- Native ScrollingFrame touch scrolling is unreliable in CoreGui on some
+    -- mobile executors. Give every Linoria ScrollingFrame a small custom
+    -- touch-scroll hook that works with the menu's UIScale.
+    local scrollPatch = [[
+    if _Instance:IsA('ScrollingFrame') then
+        _Instance.Active = true;
+        _Instance.ScrollingEnabled = false;
+
+        local scrollState = nil;
+        local function getMenuScale(inst)
+            local node = inst;
+            while node do
+                local s = node:FindFirstChildOfClass('UIScale');
+                if s then return s.Scale or 1 end;
+                node = node.Parent;
+            end;
+            return 1;
+        end;
+
+        local function scrollTo(touch)
+            if not scrollState then return end;
+            local point = touch.Position;
+            local sc = scrollState.scale or 1;
+            if sc <= 0 then sc = 1 end;
+            local dx = point.X - scrollState.start.X;
+            local dy = point.Y - scrollState.start.Y;
+            if math.abs(dx) + math.abs(dy) < 6 then return end;
+            local visible = _Instance.AbsoluteSize.Y / sc;
+            local maxCanvas = math.max(0, _Instance.CanvasSize.Y.Offset - visible);
+            _Instance.CanvasPosition = Vector2.new(
+                scrollState.canvas.X,
+                math.clamp(scrollState.canvas.Y - dy / sc, 0, maxCanvas)
+            );
+        end;
+
+        _Instance.InputBegan:Connect(function(Input)
+            if Input.UserInputType == Enum.UserInputType.Touch then
+                local sc = getMenuScale(_Instance);
+                if sc <= 0 then sc = 1 end;
+                scrollState = {
+                    input = Input,
+                    start = Vector2.new(Input.Position.X, Input.Position.Y),
+                    canvas = _Instance.CanvasPosition,
+                    scale = sc
+                };
+            end;
+        end);
+
+        _Instance.InputChanged:Connect(function(Input)
+            if not scrollState then return end;
+            if Input ~= scrollState.input and Input.UserInputType ~= Enum.UserInputType.MouseMovement then return end;
+            scrollTo(Input);
+        end);
+
+        _Instance.InputEnded:Connect(function(Input)
+            if scrollState and Input == scrollState.input then scrollState = nil end;
+        end);
+
+        InputService.TouchMoved:Connect(function(touch)
+            if scrollState then scrollTo(touch) end;
+        end);
+
+        InputService.InputEnded:Connect(function(Input)
+            if Input.UserInputType == Enum.UserInputType.Touch and scrollState and Input == scrollState.input then
+                scrollState = nil;
+            end;
+        end);
+    end;
+]]
+    src = string.gsub(src,
+        "    return _Instance;\nend;\n\nfunction Library:ApplyTextStroke",
+        scrollPatch .. "    return _Instance;\nend;\n\nfunction Library:ApplyTextStroke", 1)
 
     -- Linoria's MakeDraggable is mouse-only. Replace it before CreateWindow is
     -- called with a version that handles Touch as well as MouseButton1 and
@@ -554,6 +643,7 @@ resolvedCaches.Config= {
         JumpHeight       = 50,
         NoclipEnabled    = false,
         MoveSploitEnabled = false,
+        MoveSploitReturn = false,
     },
     Emote = {
         Enabled = false,
@@ -649,7 +739,48 @@ resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
 resolvedCaches.detectedGame= "Unknown"
 resolvedCaches.rayCastOriginTol= 20
 resolvedCaches.framebreakAim= nil
+
+-- Jailbird uses its own shooting pipeline. The Da Hood MainEvent path must
+-- never run there: sending the wrong packets, or skipping the real FireServer
+-- during saFiring, is what makes a locked target unable to fire. Detection is
+-- ID-first so the fix is active immediately, even before the profile retry.
+resolvedCaches.jbDetect = {
+    placeIds = { [14772802900] = true, [6055959032] = true },
+    gameIds  = { [5091490171] = true, [2194874153] = true },
+    detected = false,
+    armed    = false,
+}
+
+resolvedCaches.armJailbirdFix = function()
+    if resolvedCaches.jbDetect.armed then return end
+    resolvedCaches.jbDetect.armed = true
+    resolvedCaches.rayCastOriginTol = math.max(resolvedCaches.rayCastOriginTol, 5000)
+    resolvedCaches.loadLog("Jailbird detected - silent aim fire compatibility enabled")
+end
+
+resolvedCaches.isJailbird = function()
+    if resolvedCaches.jbDetect.detected then return true end
+    local pid, gid = game.PlaceId, game.GameId
+    if resolvedCaches.jbDetect.placeIds[pid] or resolvedCaches.jbDetect.gameIds[gid] then
+        resolvedCaches.jbDetect.detected = true
+        if resolvedCaches.detectedGame == "Unknown" then
+            resolvedCaches.detectedGame = "Jailbird"
+            resolvedCaches.detectedGameSource = "PlaceId/GameId"
+        end
+        resolvedCaches.armJailbirdFix()
+        return true
+    end
+    local name = string.lower(tostring(resolvedCaches.detectedGame or ""))
+    if name ~= "" and string.find(name, "jailbird", 1, true) then
+        resolvedCaches.jbDetect.detected = true
+        resolvedCaches.armJailbirdFix()
+        return true
+    end
+    return false
+end
+
 resolvedCaches.loadLog("combat/shared target state ready")
+resolvedCaches.isJailbird()
 
 resolvedCaches.Lighting= game:GetService("Lighting")
 resolvedCaches.originalLighting= {
@@ -2749,37 +2880,59 @@ local function updateNoclip()
     end
 end
 
--- MoveSploit: ghost through walls then snap back to saved position on deactivate
-resolvedCaches.moveSploitSavedPos= nil
-resolvedCaches.moveSploitActive= false
-resolvedCaches.moveSploitKeyWasHeld= false
+-- MoveSploit: hold-to-ghost. Collision changes are cached and refreshed at
+-- 4 Hz instead of rewriting every character part on every render frame.
+resolvedCaches.moveSploitSavedCF = nil
+resolvedCaches.moveSploitActive = false
+resolvedCaches.moveSploitKeyWasHeld = false
+resolvedCaches.moveSploitParts = {}
+resolvedCaches.moveSploitNextRefresh = 0
+
+local function applyMoveSploitCollision(char)
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") and resolvedCaches.moveSploitParts[part] == nil then
+            local ok, collide = pcall(function() return part.CanCollide end)
+            if ok then
+                resolvedCaches.moveSploitParts[part] = collide
+                if collide then pcall(function() part.CanCollide = false end) end
+            end
+        end
+    end
+end
+
+local function restoreMoveSploitCollision()
+    for part, collide in pairs(resolvedCaches.moveSploitParts) do
+        if part.Parent then pcall(function() part.CanCollide = collide end) end
+        resolvedCaches.moveSploitParts[part] = nil
+    end
+end
 
 local function activateMoveSploit()
     local char = resolvedCaches.LocalPlayer.Character
     local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
-    resolvedCaches.moveSploitSavedPos = hrp.Position
-    resolvedCaches.moveSploitActive   = true
+    -- Store the full CFrame so an optional return keeps the player's rotation.
+    resolvedCaches.moveSploitSavedCF = hrp.CFrame
+    resolvedCaches.moveSploitActive = true
     resolvedCaches.Config.Movement.MoveSploitEnabled = true
+    resolvedCaches.moveSploitNextRefresh = 0
+    applyMoveSploitCollision(char)
 end
 
 local function deactivateMoveSploit()
     resolvedCaches.moveSploitActive = false
     resolvedCaches.Config.Movement.MoveSploitEnabled = false
-    local char = resolvedCaches.LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
-    if hrp and resolvedCaches.moveSploitSavedPos then
-        hrp.CFrame = CFrame.new(resolvedCaches.moveSploitSavedPos)
-    end
-    resolvedCaches.moveSploitSavedPos = nil
-    -- Restore collision on character
-    if char then
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") then
-                part.CanCollide = true
-            end
+    restoreMoveSploitCollision()
+
+    if resolvedCaches.Config.Movement.MoveSploitReturn then
+        local char = resolvedCaches.LocalPlayer.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
+        if hrp and resolvedCaches.moveSploitSavedCF then
+            pcall(function() hrp.CFrame = resolvedCaches.moveSploitSavedCF end)
         end
     end
+    resolvedCaches.moveSploitSavedCF = nil
 end
 
 local function updateMoveSploit()
@@ -2793,14 +2946,12 @@ local function updateMoveSploit()
             deactivateMoveSploit()
         end
     end
-    if not resolvedCaches.Config.Movement.MoveSploitEnabled then return end
-    local char = resolvedCaches.LocalPlayer.Character
-    if not char then return end
-    for _, part in ipairs(char:GetDescendants()) do
-        if part:IsA("BasePart") then
-            part.CanCollide = false
-        end
-    end
+    if not resolvedCaches.moveSploitActive then return end
+
+    local now = tick()
+    if now < resolvedCaches.moveSploitNextRefresh then return end
+    resolvedCaches.moveSploitNextRefresh = now + 0.25
+    applyMoveSploitCollision(resolvedCaches.LocalPlayer.Character)
 end
 
 local function clearFlight()
@@ -4464,7 +4615,10 @@ local function updateSilentAim()
         .. " fireHeld=" .. tostring(resolvedCaches.fireHeld)
         .. " redirect=" .. tostring(resolvedCaches.saShouldRedirect()), 0.5)
 
-    if resolvedCaches.Config.SilentAim.LookAtTarget and resolvedCaches.silentLockPos and resolvedCaches.fireHeld then
+    -- Jailbird's first-person weapon needs the real crosshair direction.
+    -- Rotating the camera at the lock target there prevents the gun firing.
+    if resolvedCaches.Config.SilentAim.LookAtTarget and not resolvedCaches.isJailbird()
+        and resolvedCaches.silentLockPos and resolvedCaches.fireHeld then
         resolvedCaches.Camera.CFrame = CFrame.new(resolvedCaches.Camera.CFrame.Position, resolvedCaches.silentLockPos)
     end
 end
@@ -4481,6 +4635,12 @@ resolvedCaches.saCharAddedConn = nil
 resolvedCaches.saToolChildAddedConn = nil
 
 function resolvedCaches.getMainEvent()
+    -- Jailbird's shooting must stay on its own remote path. Any remote named
+    -- MainEvent there is not Da Hood's handler, so never adopt it.
+    if resolvedCaches.isJailbird() then
+        resolvedCaches.dhMainEv = nil
+        return nil
+    end
     if resolvedCaches.dhMainEv and resolvedCaches.dhMainEv.Parent then
         return resolvedCaches.dhMainEv
     end
@@ -4504,6 +4664,16 @@ end
 function resolvedCaches.saShouldRedirect()
     if not resolvedCaches.Config.SilentAim.Enabled then return false end
     if resolvedCaches.saFiring then return true end
+    if resolvedCaches.isJailbird() then
+        -- Keep the aim redirect live for Jailbird's native fire call, including
+        -- automatic fire and tool activation. An unbound key means always-on.
+        local fireOpt = Options and Options.SilentKey
+        local noKey = not fireOpt or not fireOpt.Value or fireOpt.Value == "None" or fireOpt.Value == ""
+        return resolvedCaches.fireHeld
+            or resolvedCaches.Config.SilentAim.AlwaysOn
+            or resolvedCaches.isMobile
+            or noKey
+    end
     -- Once the real shooting remote is known, generic hooks stay off between
     -- shots so they cannot interfere with the newer targeting/HUD fixes.
     if resolvedCaches.dhMainEv and resolvedCaches.dhMainEv.Parent then
@@ -4544,6 +4714,7 @@ function resolvedCaches.saDirectFire(source)
         resolvedCaches.saLog("FIRE_SKIP", "debounced duplicate trigger", 1)
         return false
     end
+    resolvedCaches.saLastDirectFire = now
 
     -- Shared targeting first; updateSilentAim already falls back to the old
     -- LocalMouse helpers only if the newer scan finds no target at all.
@@ -4553,6 +4724,26 @@ function resolvedCaches.saDirectFire(source)
     if not aimPoint then
         resolvedCaches.saLog("FIRE_FAIL", "no aim lock - target scan found nothing", 2, true)
         return false
+    end
+
+    if resolvedCaches.isJailbird() then
+        -- Jailbird-only fire fix: let the game's own tool/mouse fire call run
+        -- untouched and keep only the aim redirect window open. saFiring stays
+        -- false here because it suppresses the real FireServer packet.
+        resolvedCaches.saLog("JAILBIRD_FIRE",
+            "native fire path + redirect window; aim=" .. tostring(aimPoint), 0)
+        resolvedCaches.saFiring = false
+        resolvedCaches.fireHeld = true
+        registerShotAttempt()
+        task.delay(0.35, function()
+            local fireOpt = Options and Options.SilentKey
+            local keepHeld = (resolvedCaches.Config.SilentAim.Enabled
+                and resolvedCaches.Config.SilentAim.AlwaysOn)
+                or resolvedCaches.isMobile
+                or (fireOpt and fireOpt:GetState() or false)
+            if not keepHeld then resolvedCaches.fireHeld = false end
+        end)
+        return true
     end
 
     local mainEv = resolvedCaches.getMainEvent()
@@ -4575,7 +4766,6 @@ function resolvedCaches.saDirectFire(source)
         return true
     end
 
-    resolvedCaches.saLastDirectFire = now
     resolvedCaches.saFiring = true
     resolvedCaches.fireHeld = true
     registerShotAttempt()
@@ -4651,7 +4841,7 @@ resolvedCaches.saWatchCharacter(resolvedCaches.LocalPlayer.Character)
 
 -- Resolve MainEvent in the background instead of inside a shot event.
 task.spawn(function()
-    while not resolvedCaches.dhMainEv do
+    while not resolvedCaches.dhMainEv and not resolvedCaches.isJailbird() do
         resolvedCaches.getMainEvent()
         task.wait(1)
     end
@@ -4835,7 +5025,9 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
     if typeof(self) ~= "Instance" then return resolvedCaches.Namecall(self, ...) end
 
     -- Direct fire already sends redirected packets; never rewrite them twice.
-    if resolvedCaches.saFiring and (method == "FireServer" or method == "InvokeServer") then
+    -- Jailbird's native fire call must never be skipped here.
+    if resolvedCaches.saFiring and not resolvedCaches.isJailbird()
+        and (method == "FireServer" or method == "InvokeServer") then
         resolvedCaches.saLog("NAMECALL_SKIP", method .. " on " .. tostring(self:GetFullName())
             .. " passed through during saFiring", 1)
         return resolvedCaches.Namecall(self, ...)
@@ -5175,7 +5367,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v9"
+    local MARKER = "TND SILENT FIX v11"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -5216,6 +5408,10 @@ local function applyGameProfile(profile)
     resolvedCaches.detectedGame       = profile.name
     resolvedCaches.detectedGameSource = profile.source or "profile"
     resolvedCaches.rayCastOriginTol   = profile.rayCastOriginTol or 20
+    -- Marketplace/in-match names may differ from the root Jailbird name.
+    if resolvedCaches.isJailbird() then
+        resolvedCaches.rayCastOriginTol = math.max(resolvedCaches.rayCastOriginTol, 5000)
+    end
     print("[tnd.lol] Game detected: " .. tostring(profile.name)
         .. " | PlaceId: " .. tostring(game.PlaceId)
         .. " | GameId: " .. tostring(game.GameId)
@@ -5263,6 +5459,15 @@ task.spawn(function()
                     local controllers = ps and ps:FindFirstChild("Controllers")
                     return controllers ~= nil and controllers:FindFirstChild("Aim") ~= nil
                 end,
+            },
+            {
+                name             = "Jailbird",
+                placeIds         = { 14772802900, 6055959032 },
+                gameIds          = { 5091490171, 2194874153 },
+                -- Jailbird bullets can originate at the muzzle, far from the
+                -- camera. Keep every camera/muzzle ray inside the redirect gate.
+                rayCastOriginTol = 5000,
+                detect           = function() return resolvedCaches.isJailbird() end,
             },
             {
                 name             = "Jailbreak",
@@ -6523,6 +6728,10 @@ resolvedCaches.LabelRefs.MoveSploitKey = resolvedCaches.MoveSploitBox:AddLabel("
 resolvedCaches.LabelRefs.MoveSploitKey:AddKeyPicker("MoveSploitKey", {
     Default = "None", Mode = "Hold", Text = "MoveSploit Key",
 })
+resolvedCaches.MoveSploitBox:AddToggle("MovementMoveSploitReturn", {
+    Text = "Return On Release", Default = resolvedCaches.Config.Movement.MoveSploitReturn,
+    Callback = function(v) resolvedCaches.Config.Movement.MoveSploitReturn = v end,
+})
 
 resolvedCaches.WorldBox= resolvedCaches.Tabs.World:AddLeftGroupbox("World")
 resolvedCaches.WorldBox:AddToggle("WorldFullbright", {
@@ -6957,7 +7166,7 @@ if resolvedCaches.isMobile then
         btn.MouseButton1Click:Connect(toggleMenu)
         if btn.TouchTap then btn.TouchTap:Connect(toggleMenu) end
     end)
-    resolvedCaches.loadLog("mobile floating TND button + menu drag handle ready")
+    resolvedCaches.loadLog("mobile floating TND button + drag/scroll/dropdown patch ready")
 end
 
 armTeleportReinject()
@@ -7110,6 +7319,7 @@ local function Unload()
     resolvedCaches.Config.FakeLag.Enabled = false
     resolvedCaches.fakeLagCleanup(resolvedCaches._fakeLagState, nil)
     pcall(function() if resolvedCaches.lagPanel.frame then resolvedCaches.lagPanel.frame:Destroy() end end)
+    if resolvedCaches.moveSploitActive then deactivateMoveSploit() end
     resolvedCaches.Config.Movement.FlightEnabled = false
     clearFlight()
     if resolvedCaches.originalWalkSpeed ~= nil then

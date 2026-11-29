@@ -1,30 +1,229 @@
+local resolvedCaches = { texture = {}, aura = {}, hitfx = {}, killaura = {} }
+
+-- Startup marker: if this appears in the executor console, the script loaded.
+print("tnd.lol print test")
+
 if getgenv().BrutalPvP_Unload then
     pcall(getgenv().BrutalPvP_Unload)
 end
 
-local Library      = loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/Library.lua"))()
-local ThemeManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua"))()
-local SaveManager  = loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua"))()
+-- Detect touch devices before Linoria loads so the library source can be
+-- patched for touch input. Small touchscreen hybrids are treated as mobile too.
+resolvedCaches.isMobile = false
+pcall(function()
+    local uis = game:GetService("UserInputService")
+    local vp = workspace.CurrentCamera.ViewportSize
+    resolvedCaches.isMobile = uis.TouchEnabled
+        and (not uis.MouseEnabled or vp.X < 900)
+end)
 
-local Players          = game:GetService("Players")
-local RunService       = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService     = game:GetService("TweenService")
-local Camera           = workspace.CurrentCamera
+-- Linoria only listens for MouseButton1 and Mouse.X/Y. On Android/iOS that
+-- means every tap is ignored. Rewrite those checks in the fetched source
+-- before loadstring, then inject touch-state helpers at the top of the chunk.
+resolvedCaches.loadLibrarySource = function()
+    local src = game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/Library.lua")
+    if not resolvedCaches.isMobile or type(src) ~= "string" then return src end
 
-local cachedPlayers = Players:GetPlayers()
-local LocalPlayer      = Players.LocalPlayer
-local LocalMouse       = LocalPlayer:GetMouse()
-local isMobile         = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+    src = string.gsub(src, "Input%.UserInputType == Enum%.UserInputType%.MouseButton1", "isClickInput(Input)")
+    src = string.gsub(src, "Input%.UserInputType ~= Enum%.UserInputType%.MouseButton1", "not isClickInput(Input)")
+    src = string.gsub(src, "InputService:IsMouseButtonPressed%(Enum%.UserInputType%.MouseButton1%)", "isClickHeld()")
+    src = string.gsub(src, "Mouse%.X", "pointerPos().X")
+    src = string.gsub(src, "Mouse%.Y", "pointerPos().Y")
 
-local Config = {
+    local patch = [[
+    local touchHeld = false
+    local touchInput = nil
+    local touchPoint = Vector2.new(0, 0)
+    InputService.InputBegan:Connect(function(Input)
+        if Input.UserInputType == Enum.UserInputType.Touch then
+            touchHeld = true
+            touchInput = Input
+            touchPoint = Vector2.new(Input.Position.X, Input.Position.Y)
+        end
+    end)
+    InputService.InputChanged:Connect(function(Input)
+        if touchHeld and Input == touchInput and Input.UserInputType == Enum.UserInputType.Touch then
+            touchPoint = Vector2.new(Input.Position.X, Input.Position.Y)
+        end
+    end)
+    InputService.InputEnded:Connect(function(Input)
+        if Input == touchInput then
+            touchHeld = false
+            touchInput = nil
+        end
+    end)
+    InputService.TouchEnded:Connect(function()
+        touchHeld = false
+        touchInput = nil
+    end)
+    local function isClickInput(Input)
+        if Input.UserInputType == Enum.UserInputType.Touch then return true end
+        return Input.UserInputType == Enum.UserInputType.MouseButton1 and not touchHeld
+    end
+    local function isClickHeld()
+        return touchHeld or InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    end
+    local function pointerPos()
+        if touchHeld then return touchPoint end
+        local ok, pos = pcall(function() return InputService:GetMouseLocation() end)
+        if ok and pos then return pos end
+        return Vector2.new(Mouse.X, Mouse.Y)
+    end
+]]
+    local marker = "local InputService = game:GetService('UserInputService');"
+    local idx = string.find(src, marker, 1, true)
+    if idx then
+        src = string.sub(src, 1, idx + #marker - 1) .. "\n" .. patch .. string.sub(src, idx + #marker)
+    end
+    return src
+end
+
+resolvedCaches.Library= loadstring(resolvedCaches.loadLibrarySource())()
+resolvedCaches.ThemeManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua"))()
+resolvedCaches.SaveManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua"))()
+
+resolvedCaches.Players= game:GetService("Players")
+resolvedCaches.RunService= game:GetService("RunService")
+resolvedCaches.UserInputService= game:GetService("UserInputService")
+resolvedCaches.TweenService= game:GetService("TweenService")
+resolvedCaches.Camera= workspace.CurrentCamera
+
+resolvedCaches.cachedPlayers = resolvedCaches.Players:GetPlayers()
+resolvedCaches.LocalPlayer= resolvedCaches.Players.LocalPlayer
+
+-- resolvedCaches.charCache: captures character references via CharacterAdded before PeerBodies strips plr.Character
+resolvedCaches.charCache = {}
+local function _watchCharForPlr(plr)
+    if plr == resolvedCaches.LocalPlayer then return end
+    local function onChar(char) resolvedCaches.charCache[plr] = char end
+    if plr.Character then
+        onChar(plr.Character)
+    else
+        -- PeerBodies already stripped .Character ï¿½ search workspace recursively
+        local model = workspace:FindFirstChild(plr.Name, true)
+        if model and model:IsA("Model") and model:FindFirstChildOfClass("Humanoid", true) then
+            onChar(model)
+        end
+    end
+    plr.CharacterAdded:Connect(onChar)
+end
+for _, plr in ipairs(resolvedCaches.cachedPlayers) do task.spawn(_watchCharForPlr, plr) end
+resolvedCaches.Players.PlayerAdded:Connect(_watchCharForPlr)
+resolvedCaches.Players.PlayerRemoving:Connect(function(plr) resolvedCaches.charCache[plr] = nil end)
+
+-- Background scanner: fills resolvedCaches.charCache for games that hide plr.Character or use folders.
+-- Tries engine-level GetPlayerFromCharacter first, then username match.
+task.spawn(function()
+    local function tryObj(obj)
+        if not obj:IsA("Model") then return end
+        local myChar = resolvedCaches.LocalPlayer.Character
+        if obj == myChar then return end
+        -- Engine-level lookup first (cheap native call, works even when
+        -- plr.Character is nil on some executors).
+        local ok, owner = pcall(function() return resolvedCaches.Players:GetPlayerFromCharacter(obj) end)
+        if ok and owner and owner ~= resolvedCaches.LocalPlayer and owner.Parent then
+            resolvedCaches.charCache[owner] = obj
+            return
+        end
+        -- Only models named after a real player get the expensive recursive
+        -- humanoid scan; FX/asset clones are skipped entirely.
+        local nameMatch = false
+        for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+            if p.Name == obj.Name then nameMatch = true break end
+        end
+        if not nameMatch then return end
+        if not obj:FindFirstChildOfClass("Humanoid", true) then return end
+        -- Username match fallback
+        for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+            if p ~= resolvedCaches.LocalPlayer and p.Name == obj.Name then
+                if not resolvedCaches.charCache[p] or not resolvedCaches.charCache[p].Parent then
+                    resolvedCaches.charCache[p] = obj
+                end
+                break
+            end
+        end
+    end
+    while task.wait(0.5) do
+        for _, obj in ipairs(workspace:GetChildren()) do
+            tryObj(obj)
+            if obj:IsA("Folder") or obj:IsA("Model") then
+                for _, child in ipairs(obj:GetChildren()) do tryObj(child) end
+            end
+        end
+        -- Per-player recursive search as fallback for deeply nested characters
+        for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+            if p ~= resolvedCaches.LocalPlayer and not (resolvedCaches.charCache[p] and resolvedCaches.charCache[p].Parent) then
+                local model = workspace:FindFirstChild(p.Name, true)
+                if model and model:IsA("Model") and model:FindFirstChildOfClass("Humanoid", true) then
+                    resolvedCaches.charCache[p] = model
+                end
+            end
+        end
+    end
+end)
+
+-- Event-driven: catch characters appearing at any workspace depth
+workspace.DescendantAdded:Connect(function(desc)
+    if not desc:IsA("Model") then return end
+    task.defer(function()
+        if not desc.Parent then return end
+        local ok, owner = pcall(function() return resolvedCaches.Players:GetPlayerFromCharacter(desc) end)
+        if ok and owner and owner ~= resolvedCaches.LocalPlayer and owner.Parent then
+            resolvedCaches.charCache[owner] = desc
+            return
+        end
+        -- Only player-named models need the recursive humanoid scan; FX
+        -- clones are ignored without walking their descendants.
+        local nameMatch = false
+        for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+            if p.Name == desc.Name then nameMatch = true break end
+        end
+        if not nameMatch then return end
+        if not desc:FindFirstChildOfClass("Humanoid", true) then return end
+        for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+            if p ~= resolvedCaches.LocalPlayer and p.Name == desc.Name then
+                if not resolvedCaches.charCache[p] or not resolvedCaches.charCache[p].Parent then
+                    resolvedCaches.charCache[p] = desc
+                end
+                break
+            end
+        end
+    end)
+end)
+
+-- One-time full scan for players already in-game before this script loaded
+task.delay(0.3, function()
+    for _, desc in ipairs(workspace:GetDescendants()) do
+        if desc:IsA("Model") and desc:FindFirstChildOfClass("Humanoid", true) then
+            local ok, owner = pcall(function() return resolvedCaches.Players:GetPlayerFromCharacter(desc) end)
+            if ok and owner and owner ~= resolvedCaches.LocalPlayer and owner.Parent then
+                if not resolvedCaches.charCache[owner] then resolvedCaches.charCache[owner] = desc end
+            else
+                for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+                    if p ~= resolvedCaches.LocalPlayer and p.Name == desc.Name then
+                        if not resolvedCaches.charCache[p] then resolvedCaches.charCache[p] = desc end
+                        break
+                    end
+                end
+            end
+        end
+    end
+end)
+
+resolvedCaches.LocalMouse = resolvedCaches.LocalPlayer:GetMouse()
+-- Keep the early detection; only fill it here if the first probe was skipped.
+if resolvedCaches.isMobile == nil then
+    resolvedCaches.isMobile = resolvedCaches.UserInputService.TouchEnabled and not resolvedCaches.UserInputService.MouseEnabled
+end
+
+resolvedCaches.Config= {
     ESP = {
         Enabled      = true,
         BoxStyle     = "2D",
         Skeleton     = false,
         ChinaHat     = false,
         Tracers      = false,
-        TracerPosition = "Bottom",
+        TracerPosition = "Mouse",
         Name         = true,
         Health       = true,
         HealthBar    = true,
@@ -70,20 +269,24 @@ local Config = {
     },
     Aimbot = {
         Enabled       = false,
+        AlwaysOn      = false,
 
-        CenterScreenAim = true,
+        CenterScreenAim = false,
         FOV           = 120,
         Smoothness    = 0,
         TargetPart    = "Head",
+        UseClosestPart = false,
         ShowFOVCircle = true,
         CircleColor   = Color3.fromRGB(255, 255, 255),
         StickyAim     = true,
         VisibleCheck  = false,
         LookAtTarget  = false,
+        TeamCheck     = false,
     },
     SilentAim = {
 
         Enabled      = false,
+        AlwaysOn     = false,
         TargetPart   = "Head",
         StickyAim    = true,
         VisibleCheck = false,
@@ -96,13 +299,11 @@ local Config = {
         Smoothness    = 0,
         ShowFOVCircle = false,
         CircleColor   = Color3.fromRGB(255, 0, 0),
-        TargetTracer      = false,
-        TargetTracerColor = Color3.fromRGB(255, 0, 0),
         LookAtTarget      = false,
 
         StealthMode       = false,
-        MagicBullet       = false,
-        AutoShoot         = false,
+        UseClosestPart    = false,
+        Wallbang          = false,
     },
     Chams = {
         Enabled            = true,
@@ -119,13 +320,17 @@ local Config = {
 
         TexturePreset       = "Custom",
 
-        SelfEnabled = false,
-        SelfColor   = Color3.fromRGB(0, 170, 255),
+        SelfEnabled             = false,
+        SelfColor               = Color3.fromRGB(0, 170, 255),
+        SelfFillTransparency    = 0.5,
+        SelfOutlineColor        = Color3.fromRGB(255, 255, 255),
+        SelfOutlineTransparency = 0,
 
         GunEnabled          = false,
         GunColor            = Color3.fromRGB(255, 170, 0),
         GunFillTransparency = 0.3,
         GunOutlineColor     = Color3.fromRGB(255, 255, 255),
+        GunMaterialEnabled  = false,
     },
     Camera = {
         FOVEnabled = false,
@@ -138,8 +343,21 @@ local Config = {
         Gap          = 4,
         Color        = Color3.fromRGB(255, 255, 255),
         ShowLabel    = false,
-        FollowMouse  = false,
+        FollowMouse  = true,
         LockOnTarget = false,
+        LockRadius   = 250,
+        LockTargetPart = "Head",
+        SpinEnabled  = false,
+        SpinSpeed    = 90,
+        spinAngle    = 0,
+    },
+    FakeLag = {
+        Enabled        = false,
+        Method         = "Server Desync",
+        Intensity      = 8,
+        ReleaseFrames  = 3,
+        DesyncWallbang = true,
+        ShowStatus     = true,
     },
 
     CameraStretch = {
@@ -189,12 +407,25 @@ local Config = {
         SkyEnabled  = false,
         SkyPreset   = "Custom",
         SkyCustomId = "",
+
+        GlobalShadowsOff      = false,
+        RemoveDecals          = false,
+        BrightnessEnabled     = false,
+        BrightnessValue       = 2,
+        AmbientEnabled        = false,
+        AmbientColor          = Color3.fromRGB(128, 128, 128),
+        GravityEnabled        = false,
+        GravityValue          = 100,
     },
     Movement = {
-        SpeedEnabled  = false,
-        Speed         = 50,
-        FlightEnabled = false,
-        FlightSpeed   = 80,
+        SpeedEnabled     = false,
+        Speed            = 50,
+        FlightEnabled    = false,
+        FlightSpeed      = 80,
+        JumpBoostEnabled = false,
+        JumpHeight       = 50,
+        NoclipEnabled    = false,
+        MoveSploitEnabled = false,
     },
     Emote = {
         Enabled = false,
@@ -206,10 +437,18 @@ local Config = {
     Settings = {
 
         AutoLoadEnabled = false,
+        AutoLoadInstant = true,
         AutoLoadPath    = "brutalpvp_cheat.lua",
+        MenuToggleKey   = "RightControl",
     },
     TargetInfo = {
-        Enabled = false,
+        Enabled        = false,
+        UseCombatTarget= true,
+        ShowDistance   = true,
+        ShowSource     = true,
+        ShowTracer     = true,
+        TracerRadius   = 400,
+        TracerColor    = Color3.fromRGB(255, 0, 0),
     },
     Visuals = {
 
@@ -223,20 +462,29 @@ local Config = {
         FootTrailColor     = Color3.fromRGB(255, 255, 255),
         FootTrailLifetime  = 0.8,
         FootTrailWidth     = 1,
-        OrbitTextEnabled = false,
-        OrbitTextColor   = Color3.fromRGB(255, 255, 255),
-        OrbitTextRadius  = 4,
-        OrbitTextSpeed   = 90,
-        OrbitTextHeight  = 3,
+        OrbitTextEnabled    = false,
+        OrbitTextColor      = Color3.fromRGB(255, 255, 255),
+        OrbitTextBrightness = 0.55,
+        OrbitTextCount      = 1,
+        OrbitTextRadius     = 4,
+        OrbitTextSpeed      = 90,
+        OrbitTextHeight     = 3,
+    },
+    Bypass = {
+        AntiKick       = false,
+        AdonisBlock    = false,
+        NamecallDetect = false,
+        IndexDetect    = false,
     },
 }
 
-local _adonisPassthrough = false
+resolvedCaches._adonisPassthrough= false
+resolvedCaches.adonisBlockedRemote= nil
 
-local espCache  = {}
-local espFrameCounter = 0
+resolvedCaches.espCache = {}
+resolvedCaches.espFrameCounter= 0
 
-local HIT_SOUNDS = {
+resolvedCaches.HIT_SOUNDS= {
     Default   = "rbxassetid://1347140027",
     Bell      = "rbxassetid://6534947240",
     Bubble    = "rbxassetid://6534947588",
@@ -252,60 +500,111 @@ local HIT_SOUNDS = {
     Neverlose = "rbxassetid://6534948092",
 }
 
-local hitSound = Instance.new("Sound")
-hitSound.SoundId = HIT_SOUNDS.Default
-hitSound.Volume = 0.8
+resolvedCaches.hitSound= Instance.new("Sound")
+resolvedCaches.hitSound.SoundId = resolvedCaches.HIT_SOUNDS.Default
+resolvedCaches.hitSound.Volume = 0.8
 
-hitSound.Parent = game:GetService("SoundService")
-local aimHeld   = false
-local fireHeld  = false
-local fovCircle = nil
-local aimStickyState    = { target = nil }
-local silentStickyState  = { target = nil }
-local autoShootState     = { target = nil }
-local autoShootLastFire  = 0
-local silentLockPos, silentLockPart = nil, nil
-local champCache = {}
-local originalFOV = Camera.FieldOfView
+resolvedCaches.hitSound.Parent = game:GetService("SoundService")
+resolvedCaches.aimHeld= false
+resolvedCaches.fireHeld= false
+resolvedCaches.fovCircle= nil
+resolvedCaches.aimStickyState= { target = nil }
+resolvedCaches.silentStickyState= { target = nil }
+-- Separate buckets let the HUD/tracer prefer Silent Aim, then Aimbot,
+-- instead of re-scanning and showing whoever happens to be under the view.
+resolvedCaches.aimbotTarget = { plr = nil, pos = nil, part = nil }
+resolvedCaches.silentTarget = { plr = nil, pos = nil, part = nil }
+resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
+resolvedCaches.champCache= {}
+resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
+resolvedCaches.detectedGame= "Unknown"
+resolvedCaches.rayCastOriginTol= 20
+resolvedCaches.framebreakAim= nil
 
-local Lighting = game:GetService("Lighting")
-local originalLighting = {
-    Brightness     = Lighting.Brightness,
-    ClockTime      = Lighting.ClockTime,
-    FogStart       = Lighting.FogStart,
-    FogEnd         = Lighting.FogEnd,
-    FogColor       = Lighting.FogColor,
-    GlobalShadows  = Lighting.GlobalShadows,
-    Ambient        = Lighting.Ambient,
-    OutdoorAmbient = Lighting.OutdoorAmbient,
+resolvedCaches.Lighting= game:GetService("Lighting")
+resolvedCaches.originalLighting= {
+    Brightness     = resolvedCaches.Lighting.Brightness,
+    ClockTime      = resolvedCaches.Lighting.ClockTime,
+    FogStart       = resolvedCaches.Lighting.FogStart,
+    FogEnd         = resolvedCaches.Lighting.FogEnd,
+    FogColor       = resolvedCaches.Lighting.FogColor,
+    GlobalShadows  = resolvedCaches.Lighting.GlobalShadows,
+    Ambient        = resolvedCaches.Lighting.Ambient,
+    OutdoorAmbient = resolvedCaches.Lighting.OutdoorAmbient,
 }
-local removedAtmosphere = nil
-local existingAtmosphere = Lighting:FindFirstChildOfClass("Atmosphere")
-local originalAtmosphereProps = existingAtmosphere and {
-    Density = existingAtmosphere.Density,
-    Haze    = existingAtmosphere.Haze,
-    Glare   = existingAtmosphere.Glare,
-    Color   = existingAtmosphere.Color,
-    Decay   = existingAtmosphere.Decay,
+resolvedCaches.originalGravity= workspace.Gravity
+resolvedCaches.removedAtmosphere= nil
+resolvedCaches.removedDecals= {}
+resolvedCaches.decalAddedConn= nil
+
+local function removeDecals()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("Decal") or v:IsA("Texture") then
+            if not resolvedCaches.removedDecals[v] then
+                resolvedCaches.removedDecals[v] = v.Transparency
+                v.Transparency = 1
+            end
+        end
+    end
+    if not resolvedCaches.decalAddedConn then
+        resolvedCaches.decalAddedConn = workspace.DescendantAdded:Connect(function(v)
+            if resolvedCaches.Config.World.RemoveDecals and (v:IsA("Decal") or v:IsA("Texture")) then
+                resolvedCaches.removedDecals[v] = v.Transparency
+                v.Transparency = 1
+            end
+        end)
+    end
+end
+
+local function restoreDecals()
+    for v, orig in pairs(resolvedCaches.removedDecals) do
+        pcall(function() v.Transparency = orig end)
+    end
+    resolvedCaches.removedDecals = {}
+    if resolvedCaches.decalAddedConn then
+        resolvedCaches.decalAddedConn:Disconnect()
+        resolvedCaches.decalAddedConn = nil
+    end
+end
+resolvedCaches.existingAtmosphere= resolvedCaches.Lighting:FindFirstChildOfClass("Atmosphere")
+resolvedCaches.originalAtmosphereProps= resolvedCaches.existingAtmosphere and {
+    Density = resolvedCaches.existingAtmosphere.Density,
+    Haze    = resolvedCaches.existingAtmosphere.Haze,
+    Glare   = resolvedCaches.existingAtmosphere.Glare,
+    Color   = resolvedCaches.existingAtmosphere.Color,
+    Decay   = resolvedCaches.existingAtmosphere.Decay,
 } or nil
 
-local chamsFolder = Instance.new("Folder")
-chamsFolder.Name = "BrutalPvP_Chams"
-chamsFolder.Parent = workspace
+resolvedCaches.chamsFolder= Instance.new("Folder")
+resolvedCaches.chamsFolder.Name = "BrutalPvP_Chams"
+resolvedCaches.chamsFolder.Parent = workspace
 
-local TEXTURE_PRESETS = {
+resolvedCaches.MATERIAL_ENUM_MAP= {
+    Neon          = Enum.Material.Neon,
+    Glass         = Enum.Material.Glass,
+    Foil          = Enum.Material.Foil,
+    Metal         = Enum.Material.Metal,
+    SmoothPlastic = Enum.Material.SmoothPlastic,
+    Ice           = Enum.Material.Ice,
+    ForceField    = Enum.Material.ForceField,
+    Marble        = Enum.Material.Marble,
+    Granite       = Enum.Material.Granite,
+    DiamondPlate  = Enum.Material.DiamondPlate,
+    CorrodedMetal = Enum.Material.CorrodedMetal,
+}
+
+resolvedCaches.TEXTURE_PRESETS= {
     Chrome      = "16444709646",
     Hologram    = "98918805295980",
     CarbonFiber = "10224226658",
     WoodTexture = "9453042",
 }
 
-local InsertService = game:GetService("InsertService")
+resolvedCaches.InsertService= game:GetService("InsertService")
 
-local resolvedCaches = { texture = {}, aura = {}, hitfx = {}, killaura = {} }
 
 local function loadAssetModel(numId)
-    local ok, model = pcall(function() return InsertService:LoadAsset(numId) end)
+    local ok, model = pcall(function() return resolvedCaches.InsertService:LoadAsset(numId) end)
     if ok and model then return model end
 
     local ok2, objects = pcall(function() return game:GetObjects("rbxassetid://" .. numId) end)
@@ -356,17 +655,11 @@ local function getResolvedTexture(assetId)
     local resolved, failReason = resolveTextureAsset(assetId)
     resolvedCaches.texture[assetId] = resolved or false
     if not resolved then
-        warn("[BrutalPvP] couldn't resolve asset " .. tostring(assetId) .. " (" .. failReason .. "). "
-            .. "Tried both InsertService:LoadAsset and game:GetObjects — if neither works on this executor, "
-            .. "unwrapping a Model id into the image inside it isn't possible here, and the presets are Model "
-            .. "ids that will not work for you. The real fix: open Roblox Studio, Toolbox > Marketplace > "
-            .. "category 'Decals', find one, right-click it > Copy Asset ID. THAT id is a genuine raw "
-            .. "Image/Decal and will work directly, no loader needed. Paste it into Custom Texture Asset Id.")
     end
     return resolved
 end
 
-local AURA_PRESETS = {
+resolvedCaches.AURA_PRESETS= {
     VFXAuras     = "14628750884",
     DarknestAura = "80145706481445",
     WingsAura    = "90816193741219",
@@ -383,8 +676,8 @@ local AURA_PRESETS = {
     AuraRNG       = "16667258916",
     MultiAuraPack = "712348549",
 }
-local activeAura = { holder = nil }
-local auraLoadGen = 0
+resolvedCaches.activeAura= { holder = nil }
+resolvedCaches.auraLoadGen= 0
 
 local function resolveAuraTemplate(assetId)
     local numId = tonumber(assetId)
@@ -392,55 +685,119 @@ local function resolveAuraTemplate(assetId)
     return loadAssetModel(numId)
 end
 
-local HITFX_PRESETS = {
+resolvedCaches.HITFX_PRESETS= {
     Burst  = "580177403",
     Sparks = "1869447175",
     Gun    = "4474917276",
     Glitch = "8135625021",
 }
 
-local function isAlive(plr)
+local function getCharacterOf(plr)
+    -- 1. Standard property (works on most games)
     local char = plr.Character
-    if not char then return false end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    return hum and hum.Health > 0
+    if char then return char end
+    -- 2. CharacterAdded cache (bypasses PeerBodies which strips plr.Character after firing)
+    char = resolvedCaches.charCache[plr]
+    if char and char.Parent then return char end
+    -- 3. Workspace recursive name search
+    local model = workspace:FindFirstChild(plr.Name, true)
+    if model and model:IsA("Model") and model:FindFirstChildOfClass("Humanoid", true) then
+        resolvedCaches.charCache[plr] = model
+        return model
+    end
+    return nil
 end
 
+local function isAlive(plr)
+    local char = getCharacterOf(plr)
+    if not (char and char.Parent) then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid", true)
+    if not hum then return false end
+    -- A bad/destroyed Humanoid must not make an otherwise valid target vanish.
+    local ok, alive = pcall(function()
+        return hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+    end)
+    return ok and alive == true
+end
+
+function resolvedCaches.setCombatTarget(bucket, plr, pos, part)
+    bucket.plr, bucket.pos, bucket.part = plr, pos, part
+end
+
+-- Shared target source for the HUD and tracer. Silent Aim wins when it has a
+-- live lock; otherwise Aimbot's current target is used.
+function resolvedCaches.getCombatTarget()
+    local s = resolvedCaches.silentTarget
+    if resolvedCaches.Config.SilentAim.Enabled and s.plr and s.pos and s.plr.Parent
+        and isAlive(s.plr) and not sameTeamCombat(s.plr) then
+        return s, "Silent Aim"
+    end
+    local a = resolvedCaches.aimbotTarget
+    if resolvedCaches.Config.Aimbot.Enabled and a.plr and a.pos and a.plr.Parent
+        and isAlive(a.plr) and not sameTeamCombat(a.plr) then
+        return a, "Aimbot"
+    end
+    return nil, "None"
+end
+
+-- Team checks are inlined (no extra top-level local) to stay under Luau's
+-- 200-local limit. Games without a real Team match are treated as enemies.
 local function sameTeam(plr)
-    return Config.ESP.TeamCheck
-        and plr.Team
-        and LocalPlayer.Team
-        and plr.Team == LocalPlayer.Team
+    if not resolvedCaches.Config.ESP.TeamCheck then return false end
+    local myTeam, theirTeam = resolvedCaches.LocalPlayer.Team, plr.Team
+    return (myTeam and theirTeam and myTeam == theirTeam) or false
 end
 
-local PART_SYNONYMS = {
-    Torso = { "Torso", "UpperTorso" },
-    Head  = { "Head" },
-}
+-- Combat honours either the ESP or the Aimbot "skip teammates" switch.
+local function sameTeamCombat(plr)
+    if not (resolvedCaches.Config.ESP.TeamCheck or resolvedCaches.Config.Aimbot.TeamCheck) then return false end
+    local myTeam, theirTeam = resolvedCaches.LocalPlayer.Team, plr.Team
+    return (myTeam and theirTeam and myTeam == theirTeam) or false
+end
 
 local function getPart(char, name)
-    for _, candidate in ipairs(PART_SYNONYMS[name] or { name }) do
-        local part = char:FindFirstChild(candidate)
-        if part then return part end
+    -- Cached on an existing table to avoid adding another top-level local
+    -- (Luau limits the main chunk to 200 locals).
+    local synonyms = resolvedCaches.partSynonyms
+    if not synonyms then
+        synonyms = {
+            Torso = { "Torso", "UpperTorso" },
+            Head  = { "HitboxHead", "Head", "HBox", "Hitbox", "HeadHitbox" },
+        }
+        resolvedCaches.partSynonyms = synonyms
     end
-    return char:FindFirstChild("HumanoidRootPart")
+    for _, candidate in ipairs(synonyms[name] or { name }) do
+        local part = char:FindFirstChild(candidate)
+            or char:FindFirstChild(candidate, true)
+        if part and part:IsA("BasePart") then return part end
+    end
+    return char:FindFirstChild("HumanoidRootPart", true)
 end
 
 local function screenDistance(p1, p2)
     return (Vector2.new(p1.X, p1.Y) - Vector2.new(p2.X, p2.Y)).Magnitude
 end
 
+-- Mouse.Hit/X can lag behind the real cursor, especially with a custom
+-- camera. GetMouseLocation is the live screen position used by Drawing.
+function resolvedCaches.getMousePos()
+    local ok, pos = pcall(function() return resolvedCaches.UserInputService:GetMouseLocation() end)
+    if ok and pos then return Vector2.new(pos.X, pos.Y) end
+    return Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
+end
+
 local function getAimCenter()
-    if Config.Aimbot.CenterScreenAim then
-        local vp = Camera.ViewportSize
+    if resolvedCaches.Config.Aimbot.CenterScreenAim then
+        local vp = resolvedCaches.Camera.ViewportSize
         return Vector2.new(vp.X / 2, vp.Y / 2)
     end
-    return Vector2.new(LocalMouse.X, LocalMouse.Y)
+    return resolvedCaches.getMousePos()
 end
 
 local function getTracerOrigin()
-    local vp = Camera.ViewportSize
-    local pos = Config.ESP.TracerPosition
+    local pos = resolvedCaches.Config.ESP.TracerPosition
+    if pos == "Mouse" then return resolvedCaches.getMousePos() end
+    local vp = resolvedCaches.Camera.ViewportSize
     if pos == "Top" then
         return Vector2.new(vp.X / 2, 0)
     elseif pos == "Middle" then
@@ -450,62 +807,70 @@ local function getTracerOrigin()
 end
 
 local function w2vp(worldPos)
-    local sp, vis = Camera:WorldToViewportPoint(worldPos)
+    local sp, vis = resolvedCaches.Camera:WorldToViewportPoint(worldPos)
     return sp, vis
 end
 
-local SKELETON_BONES_R15 = {
-    {"Head","UpperTorso"},{"UpperTorso","LowerTorso"},
-    {"UpperTorso","LeftUpperArm"},{"LeftUpperArm","LeftLowerArm"},
-    {"UpperTorso","RightUpperArm"},{"RightUpperArm","RightLowerArm"},
-    {"LowerTorso","LeftUpperLeg"},{"LeftUpperLeg","LeftLowerLeg"},
-    {"LeftLowerLeg","LeftFoot"},
-    {"LowerTorso","RightUpperLeg"},{"RightUpperLeg","RightLowerLeg"},
-    {"RightLowerLeg","RightFoot"},
-}
-local SKELETON_BONES_R6 = {
-    {"Head","Torso"},
-    {"Torso","Left Arm"},
-    {"Torso","Right Arm"},
-    {"Torso","Left Leg"},
-    {"Torso","Right Leg"},
+resolvedCaches.SKEL_BONES= {
+    R15 = {
+        {"Head","UpperTorso"},{"UpperTorso","LowerTorso"},
+        {"UpperTorso","LeftUpperArm"},{"LeftUpperArm","LeftLowerArm"},
+        {"UpperTorso","RightUpperArm"},{"RightUpperArm","RightLowerArm"},
+        {"LowerTorso","LeftUpperLeg"},{"LeftUpperLeg","LeftLowerLeg"},
+        {"LeftLowerLeg","LeftFoot"},
+        {"LowerTorso","RightUpperLeg"},{"RightUpperLeg","RightLowerLeg"},
+        {"RightLowerLeg","RightFoot"},
+    },
+    R6 = {
+        {"Head","Torso"},
+        {"Torso","Left Arm"},
+        {"Torso","Right Arm"},
+        {"Torso","Left Leg"},
+        {"Torso","Right Leg"},
+    },
 }
 
 local function getSkeletonBones(char)
-    if char:FindFirstChild("UpperTorso") then return SKELETON_BONES_R15 end
-    return SKELETON_BONES_R6
+    if char:FindFirstChild("UpperTorso") then return resolvedCaches.SKEL_BONES.R15 end
+    return resolvedCaches.SKEL_BONES.R6
 end
 
 local function getHeadAndFeet(char, hum)
-    local head = char:FindFirstChild("HitboxHead") or char:FindFirstChild("Head")
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not (head and hrp and hum) then return nil end
-    local top = head.Position + Vector3.new(0, head.Size.Y * 0.5 + 0.1, 0)
+    local hrp = char:FindFirstChild("HumanoidRootPart", true)
+    if not (hrp and hum) then return nil end
+    local head = char:FindFirstChild("HitboxHead")
+        or char:FindFirstChild("Head")
+        or char:FindFirstChild("HitboxHead", true)
+        or char:FindFirstChild("Head", true)
+    local top
+    if head and head:IsA("BasePart") then
+        top = head.Position + Vector3.new(0, head.Size.Y * 0.5 + 0.1, 0)
+    else
+        top = hrp.Position + Vector3.new(0, hum.HipHeight + 1.6, 0)
+    end
     local bottom = hrp.Position - Vector3.new(0, hum.HipHeight, 0)
     return top, bottom
 end
 
-local BOX3D_CORNERS = {
-    {-1,-1,-1},{1,-1,-1},{1,-1,1},{-1,-1,1},
-    {-1,1,-1},{1,1,-1},{1,1,1},{-1,1,1},
-}
-local BOX3D_EDGES = {
-    {1,2},{2,3},{3,4},{4,1},
-    {5,6},{6,7},{7,8},{8,5},
-    {1,5},{2,6},{3,7},{4,8},
+resolvedCaches.BOX3D= {
+    CORNERS = {
+        {-1,-1,-1},{1,-1,-1},{1,-1,1},{-1,-1,1},
+        {-1,1,-1},{1,1,-1},{1,1,1},{-1,1,1},
+    },
+    EDGES = {
+        {1,2},{2,3},{3,4},{4,1},
+        {5,6},{6,7},{7,8},{8,5},
+        {1,5},{2,6},{3,7},{4,8},
+    },
 }
 
-local CHINAHAT_SIDES       = 6
-local CHINAHAT_BASE_RADIUS = 0.55
-local CHINAHAT_BASE_HEIGHT = 0.35
-local CHINAHAT_CONE_HEIGHT = 0.5
-local CHINAHAT_BASE_OFFSETS = {}
-for i = 1, CHINAHAT_SIDES do
-    local angle = (i - 1) / CHINAHAT_SIDES * (2 * math.pi)
-    CHINAHAT_BASE_OFFSETS[i] = Vector3.new(math.cos(angle), 0, math.sin(angle))
+resolvedCaches.CHINAHAT= { SIDES = 8, BASE_RADIUS = 1.6, BASE_HEIGHT = 0.65, CONE_HEIGHT = 0.4, BASE_OFFSETS = {} }
+for i = 1, resolvedCaches.CHINAHAT.SIDES do
+    local angle = (i - 1) / resolvedCaches.CHINAHAT.SIDES * (2 * math.pi)
+    resolvedCaches.CHINAHAT.BASE_OFFSETS[i] = Vector3.new(math.cos(angle), 0, math.sin(angle))
 end
 
-local ESP_FONT = (Drawing.Fonts and Drawing.Fonts.Plex) or 2
+resolvedCaches.ESP_FONT= (Drawing.Fonts and Drawing.Fonts.Plex) or 2
 
 local function newDrawingSet()
     local box = Drawing.new("Square")
@@ -517,21 +882,21 @@ local function newDrawingSet()
     name.Size = 14
     name.Center = true
     name.Outline = true
-    name.Font = ESP_FONT
+    name.Font = resolvedCaches.ESP_FONT
     name.Visible = false
 
     local hp = Drawing.new("Text")
     hp.Size = 13
     hp.Center = true
     hp.Outline = true
-    hp.Font = ESP_FONT
+    hp.Font = resolvedCaches.ESP_FONT
     hp.Visible = false
 
     local dist = Drawing.new("Text")
     dist.Size = 13
     dist.Center = true
     dist.Outline = true
-    dist.Font = ESP_FONT
+    dist.Font = resolvedCaches.ESP_FONT
     dist.Visible = false
 
     local hpBarBg = Drawing.new("Square")
@@ -547,13 +912,34 @@ local function newDrawingSet()
     return { box = box, name = name, hp = hp, dist = dist, hpBarBg = hpBarBg, hpBar = hpBar }
 end
 
-local DRAWING_KEYS = { box = true, name = true, hp = true, dist = true, tracer = true, hpBarBg = true, hpBar = true }
-local LINE_ARRAY_KEYS = { box3d = true, skel = true, chinaHat = true }
+resolvedCaches.destroyDrawingSet, resolvedCaches.hideSet = nil, nil
+do
+    local DRAWING_KEYS = { box = true, name = true, hp = true, dist = true, tracer = true, hpBarBg = true, hpBar = true }
+    local LINE_ARRAY_KEYS = { box3d = true, skel = true, chinaHat = true }
+    resolvedCaches.destroyDrawingSet = function(set)
+        for key, d in pairs(set) do
+            if LINE_ARRAY_KEYS[key] then
+                for _, line in ipairs(d) do pcall(function() line:Remove() end) end
+            elseif DRAWING_KEYS[key] then
+                pcall(function() d:Remove() end)
+            end
+        end
+    end
+    resolvedCaches.hideSet = function(set)
+        for key, d in pairs(set) do
+            if LINE_ARRAY_KEYS[key] then
+                for _, line in ipairs(d) do line.Visible = false end
+            elseif DRAWING_KEYS[key] then
+                d.Visible = false
+            end
+        end
+    end
+end
 
 local function ensureBox3D(set)
     if not set.box3d then
         local lines = {}
-        for i = 1, #BOX3D_EDGES do
+        for i = 1, #resolvedCaches.BOX3D.EDGES do
             local l = Drawing.new("Line")
             l.Thickness = 1
             l.Visible = false
@@ -567,7 +953,7 @@ end
 local function ensureSkel(set)
     if not set.skel then
         local lines = {}
-        for i = 1, #SKELETON_BONES_R15 do
+        for i = 1, #resolvedCaches.SKEL_BONES.R15 do
             local l = Drawing.new("Line")
             l.Thickness = 1
             l.Visible = false
@@ -581,7 +967,7 @@ end
 local function ensureChinaHat(set)
     if not set.chinaHat then
         local lines = {}
-        for i = 1, CHINAHAT_SIDES * 2 do
+        for i = 1, resolvedCaches.CHINAHAT.SIDES * 2 do
             local l = Drawing.new("Line")
             l.Thickness = 1
             l.Visible = false
@@ -592,48 +978,30 @@ local function ensureChinaHat(set)
     return set.chinaHat
 end
 
-local function destroyDrawingSet(set)
-    for key, d in pairs(set) do
-        if LINE_ARRAY_KEYS[key] then
-            for _, line in ipairs(d) do pcall(function() line:Remove() end) end
-        elseif DRAWING_KEYS[key] then
-            pcall(function() d:Remove() end)
-        end
-    end
-end
-
-local function hideSet(set)
-    for key, d in pairs(set) do
-        if LINE_ARRAY_KEYS[key] then
-            for _, line in ipairs(d) do line.Visible = false end
-        elseif DRAWING_KEYS[key] then
-            d.Visible = false
-        end
-    end
-end
-
 local function playHitSound()
-    hitSound.SoundId = HIT_SOUNDS[Config.ESP.HitSoundName] or HIT_SOUNDS.Default
-    hitSound.Volume = Config.ESP.HitSoundVolume
-    hitSound:Play()
+    local now = tick()
+    if now - resolvedCaches._hitSoundLastAt < 0.08 then return end
+    resolvedCaches._hitSoundLastAt = now
+    resolvedCaches.hitSound.SoundId = resolvedCaches.HIT_SOUNDS[resolvedCaches.Config.ESP.HitSoundName] or resolvedCaches.HIT_SOUNDS.Default
+    resolvedCaches.hitSound.Volume = resolvedCaches.Config.ESP.HitSoundVolume
+    resolvedCaches.hitSound:Play()
 end
 
-local lastHitFXTime = 0
+resolvedCaches.lastHitFXTime= 0
 
 local function spawnHitFX(worldPos)
-    if not (Config.ESP.HitFXEnabled and Config.ESP.HitFXCustomId ~= "") then return end
+    if not (resolvedCaches.Config.ESP.HitFXEnabled and resolvedCaches.Config.ESP.HitFXCustomId ~= "") then return end
 
     local now = tick()
-    if now - lastHitFXTime < Config.ESP.HitFXCooldown then return end
-    lastHitFXTime = now
+    if now - resolvedCaches.lastHitFXTime < resolvedCaches.Config.ESP.HitFXCooldown then return end
+    resolvedCaches.lastHitFXTime = now
 
-    local assetId = Config.ESP.HitFXCustomId
+    local assetId = resolvedCaches.Config.ESP.HitFXCustomId
     local template = resolvedCaches.hitfx[assetId]
     if template == nil then
         template = resolveAuraTemplate(assetId) or false
         resolvedCaches.hitfx[assetId] = template
         if not template then
-            warn("[BrutalPvP] couldn't load hit effect asset " .. tostring(assetId) .. " (tried InsertService:LoadAsset and game:GetObjects)")
         end
     end
     if not template then return end
@@ -666,7 +1034,7 @@ local function spawnHitFX(worldPos)
         clone.CanTouch = false
     end
 
-    clone.Parent = chamsFolder
+    clone.Parent = resolvedCaches.chamsFolder
     if clone:IsA("Model") then
         clone:PivotTo(CFrame.new(worldPos))
     else
@@ -675,42 +1043,46 @@ local function spawnHitFX(worldPos)
 
     for _, inst in ipairs(clone:GetDescendants()) do
         if inst:IsA("ParticleEmitter") then
-            pcall(function() inst:Emit(Config.ESP.HitFXEmitCount) end)
+            pcall(function() inst:Emit(resolvedCaches.Config.ESP.HitFXEmitCount) end)
         end
     end
 
-    task.delay(Config.ESP.HitFXDuration, function()
+    task.delay(resolvedCaches.Config.ESP.HitFXDuration, function()
         pcall(function() clone:Destroy() end)
     end)
 end
 
-local hitNumberState = { pool = {}, active = {} }
+resolvedCaches.hitNumberState= { pool = {}, active = {} }
+resolvedCaches._hitSoundLastAt= 0
+resolvedCaches._hitNotifyLastAt= 0
+resolvedCaches._killNotifyLastAt= 0
 
 local function spawnHitNumber(screenPos, amount)
-    if not Config.ESP.HitNumbersEnabled then return end
-    local label = table.remove(hitNumberState.pool) or Drawing.new("Text")
+    if not resolvedCaches.Config.ESP.HitNumbersEnabled then return end
+    if #resolvedCaches.hitNumberState.active >= 8 then return end
+    local label = table.remove(resolvedCaches.hitNumberState.pool) or Drawing.new("Text")
     label.Text = "-" .. tostring(math.floor(amount + 0.5))
     label.Size = 18
     label.Center = true
     label.Outline = true
-    label.Font = ESP_FONT
-    label.Color = Config.ESP.HitNumberColor
+    label.Font = resolvedCaches.ESP_FONT
+    label.Color = resolvedCaches.Config.ESP.HitNumberColor
     label.Transparency = 0
     label.Position = screenPos
     label.Visible = true
-    table.insert(hitNumberState.active, { label = label, born = tick(), origin = screenPos })
+    table.insert(resolvedCaches.hitNumberState.active, { label = label, born = tick(), origin = screenPos })
 end
 
 local function updateHitNumbers()
     local now = tick()
     local duration = 0.7
-    for i = #hitNumberState.active, 1, -1 do
-        local fx = hitNumberState.active[i]
+    for i = #resolvedCaches.hitNumberState.active, 1, -1 do
+        local fx = resolvedCaches.hitNumberState.active[i]
         local age = now - fx.born
         if age >= duration then
             fx.label.Visible = false
-            table.insert(hitNumberState.pool, fx.label)
-            table.remove(hitNumberState.active, i)
+            table.insert(resolvedCaches.hitNumberState.pool, fx.label)
+            table.remove(resolvedCaches.hitNumberState.active, i)
         else
             local t = age / duration
             fx.label.Position = Vector2.new(fx.origin.X, fx.origin.Y - t * 30)
@@ -720,15 +1092,14 @@ local function updateHitNumbers()
 end
 
 local function spawnKillAura(worldPos)
-    if not (Config.ESP.KillAuraEnabled and Config.ESP.KillAuraCustomId ~= "") then return end
+    if not (resolvedCaches.Config.ESP.KillAuraEnabled and resolvedCaches.Config.ESP.KillAuraCustomId ~= "") then return end
 
-    local assetId = Config.ESP.KillAuraCustomId
+    local assetId = resolvedCaches.Config.ESP.KillAuraCustomId
     local template = resolvedCaches.killaura[assetId]
     if template == nil then
         template = resolveAuraTemplate(assetId) or false
         resolvedCaches.killaura[assetId] = template
         if not template then
-            warn("[BrutalPvP] couldn't load kill aura asset " .. tostring(assetId) .. " (tried InsertService:LoadAsset and game:GetObjects)")
         end
     end
     if not template then return end
@@ -773,7 +1144,7 @@ local function spawnKillAura(worldPos)
         clone.Transparency = 1
     end
 
-    clone.Parent = chamsFolder
+    clone.Parent = resolvedCaches.chamsFolder
     if clone:IsA("Model") then
         clone:PivotTo(CFrame.new(worldPos))
     else
@@ -782,24 +1153,24 @@ local function spawnKillAura(worldPos)
 
     for _, inst in ipairs(clone:GetDescendants()) do
         if inst:IsA("ParticleEmitter") then
-            pcall(function() inst:Emit(Config.ESP.KillAuraEmitCount) end)
+            pcall(function() inst:Emit(resolvedCaches.Config.ESP.KillAuraEmitCount) end)
         end
     end
 
-    task.delay(Config.ESP.KillAuraDuration, function()
+    task.delay(resolvedCaches.Config.ESP.KillAuraDuration, function()
         pcall(function() clone:Destroy() end)
     end)
 end
 
-local lastHitChamsTime = 0
+resolvedCaches.lastHitChamsTime= 0
 
 local function spawnHitChams(char)
-    if not Config.ESP.HitChamsEnabled then return end
+    if not resolvedCaches.Config.ESP.HitChamsEnabled then return end
     if not (char and char.Parent) then return end
 
     local now = tick()
-    if now - lastHitChamsTime < Config.ESP.HitChamsCooldown then return end
-    lastHitChamsTime = now
+    if now - resolvedCaches.lastHitChamsTime < resolvedCaches.Config.ESP.HitChamsCooldown then return end
+    resolvedCaches.lastHitChamsTime = now
 
     local holder = Instance.new("Model")
     local clonedAny = false
@@ -822,51 +1193,28 @@ local function spawnHitChams(char)
         return
     end
 
-    holder.Parent = chamsFolder
+    holder.Parent = resolvedCaches.chamsFolder
 
     local highlight = Instance.new("Highlight")
     highlight.Adornee = holder
-    highlight.FillColor = Config.ESP.HitChamsColor
-    highlight.FillTransparency = 1
-    highlight.OutlineColor = Config.ESP.HitChamsOutlineColor
-    highlight.OutlineTransparency = 1
+    highlight.FillColor = resolvedCaches.Config.ESP.HitChamsColor
+    highlight.FillTransparency = resolvedCaches.Config.ESP.HitChamsFillTransparency
+    highlight.OutlineColor = resolvedCaches.Config.ESP.HitChamsOutlineColor
+    highlight.OutlineTransparency = 0
     highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.Parent = chamsFolder
+    highlight.Parent = resolvedCaches.chamsFolder
 
-    local duration = Config.ESP.HitChamsDuration
-    local fadeInTime = math.min(0.15, duration * 0.3)
-    local fadeOutTime = duration - fadeInTime
+    local duration = resolvedCaches.Config.ESP.HitChamsDuration
+    local holdTime = duration * 0.4
+    local fadeOutTime = duration - holdTime
 
-    pcall(function()
-        TweenService:Create(highlight, TweenInfo.new(fadeInTime, Enum.EasingStyle.Linear), {
-            FillTransparency = Config.ESP.HitChamsFillTransparency,
-            OutlineTransparency = 0,
-        }):Play()
-    end)
-
-    local partOriginalTransparency = {}
-    for _, inst in ipairs(holder:GetChildren()) do
-        if inst:IsA("BasePart") then
-            partOriginalTransparency[inst] = inst.Transparency
-        end
-    end
-
-    task.delay(fadeInTime, function()
+    task.delay(holdTime, function()
         pcall(function()
-            TweenService:Create(highlight, TweenInfo.new(fadeOutTime, Enum.EasingStyle.Linear), {
+            resolvedCaches.TweenService:Create(highlight, TweenInfo.new(fadeOutTime, Enum.EasingStyle.Linear), {
                 FillTransparency = 1,
                 OutlineTransparency = 1,
             }):Play()
         end)
-        for inst in pairs(partOriginalTransparency) do
-            if inst.Parent then
-                pcall(function()
-                    TweenService:Create(inst, TweenInfo.new(fadeOutTime, Enum.EasingStyle.Linear), {
-                        Transparency = 1,
-                    }):Play()
-                end)
-            end
-        end
     end)
 
     task.delay(duration, function()
@@ -875,109 +1223,120 @@ local function spawnHitChams(char)
     end)
 end
 
-local hitConfirmHealth = {}
+resolvedCaches.hitConfirmHealth= {}
+resolvedCaches.lastFireTime= 0
 
 local function updateHitConfirm()
-    if not (Config.ESP.HitSoundEnabled or Config.ESP.HitFXEnabled or Config.ESP.HitChamsEnabled
-        or Config.ESP.HitNotifyEnabled or Config.ESP.KillNotifyEnabled or Config.ESP.HitNumbersEnabled
-        or Config.ESP.KillAuraEnabled) then
+    if not (resolvedCaches.Config.ESP.HitSoundEnabled or resolvedCaches.Config.ESP.HitFXEnabled or resolvedCaches.Config.ESP.HitChamsEnabled
+        or resolvedCaches.Config.ESP.HitNotifyEnabled or resolvedCaches.Config.ESP.KillNotifyEnabled or resolvedCaches.Config.ESP.HitNumbersEnabled
+        or resolvedCaches.Config.ESP.KillAuraEnabled) then
         return
     end
 
-    for _, plr in ipairs(cachedPlayers) do
-        if plr ~= LocalPlayer and not sameTeam(plr) then
-            local char = plr.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
+    for _, plr in ipairs(resolvedCaches.cachedPlayers) do
+        if plr ~= resolvedCaches.LocalPlayer and not sameTeam(plr) then
+            local char = getCharacterOf(plr)
+            local hum = char and char:FindFirstChildOfClass("Humanoid", true)
             if hum then
-                local lastHealth = hitConfirmHealth[plr]
+                local lastHealth = resolvedCaches.hitConfirmHealth[plr]
 
-                if lastHealth and hum.Health < lastHealth
-                    and (tick() - lastFireTime) <= Config.ESP.HitConfirmWindow then
-                    local hitPart = getPart(char, Config.Aimbot.TargetPart)
+                if lastHealth and hum.Health < lastHealth then
+                    local withinWindow = (tick() - resolvedCaches.lastFireTime) <= resolvedCaches.Config.ESP.HitConfirmWindow
+                    local hitPart = getPart(char, resolvedCaches.Config.Aimbot.TargetPart)
                     local isKill = hum.Health <= 0
 
-                    if Config.ESP.HitSoundEnabled then
+                    if resolvedCaches.Config.ESP.HitSoundEnabled then
                         playHitSound()
                     end
-                    if Config.ESP.HitFXEnabled and hitPart then
-                        spawnHitFX(hitPart.Position)
-                    end
-                    if Config.ESP.HitChamsEnabled then
-                        spawnHitChams(char)
-                    end
-                    if Config.ESP.HitNumbersEnabled and hitPart then
-                        local sp, vis = w2vp(hitPart.Position)
-                        if vis then
-                            spawnHitNumber(Vector2.new(sp.X, sp.Y), lastHealth - hum.Health)
-                        end
-                    end
 
-                    if isKill and Config.ESP.KillNotifyEnabled then
-                        pcall(function() Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
-                    elseif not isKill and Config.ESP.HitNotifyEnabled then
-                        local tool = char:FindFirstChildOfClass("Tool")
-                        pcall(function()
-                            Library:Notify(plr.Name .. " has been hit by " .. (tool and tool.Name or "something"), 2)
-                        end)
+                    if withinWindow then
+                        if resolvedCaches.Config.ESP.HitFXEnabled and hitPart then
+                            spawnHitFX(hitPart.Position)
+                        end
+                        if resolvedCaches.Config.ESP.HitChamsEnabled then
+                            spawnHitChams(char)
+                        end
+                        if resolvedCaches.Config.ESP.HitNumbersEnabled and hitPart then
+                            local sp, vis = w2vp(hitPart.Position)
+                            if vis then
+                                spawnHitNumber(Vector2.new(sp.X, sp.Y), lastHealth - hum.Health)
+                            end
+                        end
+                        if isKill and resolvedCaches.Config.ESP.KillNotifyEnabled then
+                            local now = tick()
+                            if now - resolvedCaches._killNotifyLastAt >= 0.5 then
+                                resolvedCaches._killNotifyLastAt = now
+                                pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
+                            end
+                        elseif not isKill and resolvedCaches.Config.ESP.HitNotifyEnabled then
+                            local now = tick()
+                            if now - resolvedCaches._hitNotifyLastAt >= 0.3 then
+                                resolvedCaches._hitNotifyLastAt = now
+                                local tool = char:FindFirstChildOfClass("Tool")
+                                pcall(function()
+                                    resolvedCaches.Library:Notify(plr.Name .. " has been hit by " .. (tool and tool.Name or "something"), 2)
+                                end)
+                            end
+                        end
                     end
                 end
 
-                if Config.ESP.KillAuraEnabled and lastHealth and lastHealth > 0 and hum.Health <= 0 then
-                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                if resolvedCaches.Config.ESP.KillAuraEnabled and lastHealth and lastHealth > 0 and hum.Health <= 0 then
+                    local hrp = char:FindFirstChild("HumanoidRootPart", true)
                     if hrp then spawnKillAura(hrp.Position) end
                 end
 
-                hitConfirmHealth[plr] = hum.Health
+                resolvedCaches.hitConfirmHealth[plr] = hum.Health
             else
-                hitConfirmHealth[plr] = nil
+                resolvedCaches.hitConfirmHealth[plr] = nil
             end
         end
     end
 
-    for plr in pairs(hitConfirmHealth) do
-        if not plr.Parent then hitConfirmHealth[plr] = nil end
+    for plr in pairs(resolvedCaches.hitConfirmHealth) do
+        if not plr.Parent then resolvedCaches.hitConfirmHealth[plr] = nil end
     end
 end
 
 local function updateESPFor(plr, skelDue, myPos)
-    if plr == LocalPlayer then
-        if espCache[plr] then destroyDrawingSet(espCache[plr]); espCache[plr] = nil end
+    if plr == resolvedCaches.LocalPlayer then
+        if resolvedCaches.espCache[plr] then resolvedCaches.destroyDrawingSet(resolvedCaches.espCache[plr]); resolvedCaches.espCache[plr] = nil end
         return
     end
 
     if not isAlive(plr) or sameTeam(plr) then
-        local set = espCache[plr]
+        local set = resolvedCaches.espCache[plr]
         if set then
 
-            hideSet(set)
+            resolvedCaches.hideSet(set)
         end
         return
     end
 
-    local char = plr.Character
-    local root = char:FindFirstChild("HumanoidRootPart")
-    local hum  = char:FindFirstChildOfClass("Humanoid")
+    local char = getCharacterOf(plr)
+    local root = char and char:FindFirstChild("HumanoidRootPart", true)
+    local hum  = char and char:FindFirstChildOfClass("Humanoid", true)
     if not root or not hum then
-        if espCache[plr] then hideSet(espCache[plr]) end
+        if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
 
     local dist = (myPos - root.Position).Magnitude
-    if dist > Config.ESP.MaxDistance then
-        if espCache[plr] then hideSet(espCache[plr]) end
+    if dist > resolvedCaches.Config.ESP.MaxDistance then
+        if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
 
     local headTop, feetBottom = getHeadAndFeet(char, hum)
     if not headTop then
-        if espCache[plr] then hideSet(espCache[plr]) end
+        if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
 
     local topSP, onScreenTop = w2vp(headTop)
     local botSP, onScreenBot = w2vp(feetBottom)
     if not (onScreenTop or onScreenBot) or topSP.Z < 0 then
-        if espCache[plr] then hideSet(espCache[plr]) end
+        if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
 
@@ -985,26 +1344,26 @@ local function updateESPFor(plr, skelDue, myPos)
     if top.Y > bottom.Y then top, bottom = bottom, top end
     local height = bottom.Y - top.Y
     if height < 4 then
-        if espCache[plr] then hideSet(espCache[plr]) end
+        if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
 
     local bodyCenter = (headTop + feetBottom) / 2
     local halfHeight = (headTop - feetBottom).Magnitude / 2
 
-    if not espCache[plr] then espCache[plr] = newDrawingSet() end
-    local set = espCache[plr]
+    if not resolvedCaches.espCache[plr] then resolvedCaches.espCache[plr] = newDrawingSet() end
+    local set = resolvedCaches.espCache[plr]
 
     local width = math.max(height * 0.45, 8)
     local cx = (top.X + bottom.X) / 2
     local cy = top.Y
 
-    set.box.Color = Config.ESP.BoxColor
-    set.name.Color = Config.ESP.NameColor
-    set.hp.Color = Config.ESP.HealthColor
-    set.dist.Color = Config.ESP.NameColor
+    set.box.Color = resolvedCaches.Config.ESP.BoxColor
+    set.name.Color = resolvedCaches.Config.ESP.NameColor
+    set.hp.Color = resolvedCaches.Config.ESP.HealthColor
+    set.dist.Color = resolvedCaches.Config.ESP.NameColor
 
-    if Config.ESP.BoxStyle == "3D" then
+    if resolvedCaches.Config.ESP.BoxStyle == "3D" then
         set.box.Visible = false
 
         local rawCFrame, rawSize = char:GetBoundingBox()
@@ -1012,19 +1371,19 @@ local function updateESPFor(plr, skelDue, myPos)
         local boxCFrame = CFrame.new(bodyCenter) * (rawCFrame - rawCFrame.Position)
         local lines = ensureBox3D(set)
         local corners, anyVisible = {}, false
-        for i, m in ipairs(BOX3D_CORNERS) do
+        for i, m in ipairs(resolvedCaches.BOX3D.CORNERS) do
             local worldCorner = (boxCFrame * CFrame.new(m[1] * halfWidth, m[2] * halfHeight, m[3] * halfDepth)).Position
             local sp, vis = w2vp(worldCorner)
             corners[i] = sp
             anyVisible = anyVisible or vis
         end
-        for i, edge in ipairs(BOX3D_EDGES) do
+        for i, edge in ipairs(resolvedCaches.BOX3D.EDGES) do
             local a, b = corners[edge[1]], corners[edge[2]]
             local line = lines[i]
             if anyVisible then
                 line.From = Vector2.new(a.X, a.Y)
                 line.To = Vector2.new(b.X, b.Y)
-                line.Color = Config.ESP.BoxColor
+                line.Color = resolvedCaches.Config.ESP.BoxColor
                 line.Visible = true
             else
                 line.Visible = false
@@ -1033,13 +1392,13 @@ local function updateESPFor(plr, skelDue, myPos)
     else
         if set.box3d then for _, l in ipairs(set.box3d) do l.Visible = false end end
 
-        if Config.ESP.BoxStyle == "Filled" then
+        if resolvedCaches.Config.ESP.BoxStyle == "Filled" then
             set.box.Filled = true
             set.box.Transparency = 0.45
             set.box.Size = Vector2.new(width, height)
             set.box.Position = Vector2.new(cx - width / 2, cy)
             set.box.Visible = true
-        elseif Config.ESP.BoxStyle == "2D" then
+        elseif resolvedCaches.Config.ESP.BoxStyle == "2D" then
             set.box.Filled = false
             set.box.Size = Vector2.new(width, height)
             set.box.Position = Vector2.new(cx - width / 2, cy)
@@ -1049,7 +1408,7 @@ local function updateESPFor(plr, skelDue, myPos)
         end
     end
 
-    if Config.ESP.Skeleton then
+    if resolvedCaches.Config.ESP.Skeleton then
 
         if skelDue or not set.skel then
             local lines = ensureSkel(set)
@@ -1064,7 +1423,7 @@ local function updateESPFor(plr, skelDue, myPos)
                     if visA or visB then
                         line.From = Vector2.new(spA.X, spA.Y)
                         line.To = Vector2.new(spB.X, spB.Y)
-                        line.Color = Config.ESP.SkeletonColor
+                        line.Color = resolvedCaches.Config.ESP.SkeletonColor
                         line.Visible = true
                     else
                         line.Visible = false
@@ -1081,38 +1440,38 @@ local function updateESPFor(plr, skelDue, myPos)
         for _, l in ipairs(set.skel) do l.Visible = false end
     end
 
-    if Config.ESP.ChinaHat then
+    if resolvedCaches.Config.ESP.ChinaHat then
 
         local lines = ensureChinaHat(set)
         local headPart = char:FindFirstChild("Head")
         local headPos = headPart and headPart.Position or (bodyCenter + Vector3.new(0, halfHeight, 0))
-        local baseCenter = headPos + Vector3.new(0, CHINAHAT_BASE_HEIGHT, 0)
-        local apexWorld = headPos + Vector3.new(0, CHINAHAT_BASE_HEIGHT + CHINAHAT_CONE_HEIGHT, 0)
+        local baseCenter = headPos + Vector3.new(0, resolvedCaches.CHINAHAT.BASE_HEIGHT, 0)
+        local apexWorld = headPos + Vector3.new(0, resolvedCaches.CHINAHAT.BASE_HEIGHT + resolvedCaches.CHINAHAT.CONE_HEIGHT, 0)
         local apexScreen, apexVis = w2vp(apexWorld)
 
         local baseScreens, anyBaseVisible = {}, false
-        for i = 1, CHINAHAT_SIDES do
-            local worldPt = baseCenter + CHINAHAT_BASE_OFFSETS[i] * CHINAHAT_BASE_RADIUS
+        for i = 1, resolvedCaches.CHINAHAT.SIDES do
+            local worldPt = baseCenter + resolvedCaches.CHINAHAT.BASE_OFFSETS[i] * resolvedCaches.CHINAHAT.BASE_RADIUS
             local sp, vis = w2vp(worldPt)
             baseScreens[i] = sp
             anyBaseVisible = anyBaseVisible or vis
         end
 
         if apexVis or anyBaseVisible then
-            for i = 1, CHINAHAT_SIDES do
+            for i = 1, resolvedCaches.CHINAHAT.SIDES do
                 local base = baseScreens[i]
-                local nextBase = baseScreens[(i % CHINAHAT_SIDES) + 1]
+                local nextBase = baseScreens[(i % resolvedCaches.CHINAHAT.SIDES) + 1]
 
                 local rib = lines[i]
                 rib.From = Vector2.new(base.X, base.Y)
                 rib.To = Vector2.new(apexScreen.X, apexScreen.Y)
-                rib.Color = Config.ESP.ChinaHatColor
+                rib.Color = resolvedCaches.Config.ESP.ChinaHatColor
                 rib.Visible = true
 
-                local edge = lines[CHINAHAT_SIDES + i]
+                local edge = lines[resolvedCaches.CHINAHAT.SIDES + i]
                 edge.From = Vector2.new(base.X, base.Y)
                 edge.To = Vector2.new(nextBase.X, nextBase.Y)
-                edge.Color = Config.ESP.ChinaHatColor
+                edge.Color = resolvedCaches.Config.ESP.ChinaHatColor
                 edge.Visible = true
             end
         else
@@ -1122,7 +1481,7 @@ local function updateESPFor(plr, skelDue, myPos)
         for _, l in ipairs(set.chinaHat) do l.Visible = false end
     end
 
-    if Config.ESP.Tracers then
+    if resolvedCaches.Config.ESP.Tracers then
         if not set.tracer then
             local line = Drawing.new("Line")
             line.Thickness = 1
@@ -1131,13 +1490,13 @@ local function updateESPFor(plr, skelDue, myPos)
         end
         set.tracer.From = getTracerOrigin()
         set.tracer.To = Vector2.new(cx, cy + height)
-        set.tracer.Color = Config.ESP.TracerColor
+        set.tracer.Color = resolvedCaches.Config.ESP.TracerColor
         set.tracer.Visible = true
     elseif set.tracer then
         set.tracer.Visible = false
     end
 
-    if Config.ESP.HealthBar then
+    if resolvedCaches.Config.ESP.HealthBar then
         local hpPct  = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
         local barW   = math.max(math.floor(width * 0.12), 3)
         local barX   = cx - width / 2 - barW - 2
@@ -1159,10 +1518,10 @@ local function updateESPFor(plr, skelDue, myPos)
 
     local textScale = math.clamp(height / 200, 0.05, 1.3)
     local gap       = 4 * textScale
-    local nameSize  = math.max(7, math.floor(14 * textScale))
-    local hpSize    = math.max(7, math.floor(13 * textScale))
+    local nameSize  = math.max(13, math.floor(16 * textScale))
+    local hpSize    = math.max(11, math.floor(13 * textScale))
 
-    if Config.ESP.Name then
+    if resolvedCaches.Config.ESP.Name then
         set.name.Text = plr.Name
         set.name.Size = nameSize
         set.name.Position = Vector2.new(cx, cy - (nameSize + gap))
@@ -1171,7 +1530,7 @@ local function updateESPFor(plr, skelDue, myPos)
         set.name.Visible = false
     end
 
-    if Config.ESP.Health then
+    if resolvedCaches.Config.ESP.Health then
         set.hp.Text = math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
         set.hp.Size = hpSize
         set.hp.Position = Vector2.new(cx, cy + height + gap)
@@ -1180,7 +1539,7 @@ local function updateESPFor(plr, skelDue, myPos)
         set.hp.Visible = false
     end
 
-    if Config.ESP.Distance then
+    if resolvedCaches.Config.ESP.Distance then
         set.dist.Text = math.floor(dist) .. "m"
         set.dist.Size = hpSize
         set.dist.Position = Vector2.new(cx, cy + height + gap + hpSize + gap)
@@ -1191,33 +1550,34 @@ local function updateESPFor(plr, skelDue, myPos)
 end
 
 local function updateESP()
-    if not Config.ESP.Enabled then
-        for _, set in pairs(espCache) do hideSet(set) end
+    if not resolvedCaches.Config.ESP.Enabled then
+        for _, set in pairs(resolvedCaches.espCache) do resolvedCaches.hideSet(set) end
         return
     end
 
-    espFrameCounter = espFrameCounter + 1
-    local skelDue = (espFrameCounter % 2 == 0)
+    resolvedCaches.espFrameCounter = resolvedCaches.espFrameCounter + 1
+    local skelDue = (resolvedCaches.espFrameCounter % 2 == 0)
 
-    local myChar = LocalPlayer.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    local myPos = myRoot and myRoot.Position or Camera.CFrame.Position
+    local myChar = resolvedCaches.LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart", true)
+    local myPos = myRoot and myRoot.Position or resolvedCaches.Camera.CFrame.Position
 
-    for _, plr in ipairs(cachedPlayers) do
-
-        pcall(updateESPFor, plr, skelDue, myPos)
+    -- One pcall already wraps this whole step in the render loop; a pcall per
+    -- player here only added overhead on every ESP tick.
+    for i = 1, #resolvedCaches.cachedPlayers do
+        updateESPFor(resolvedCaches.cachedPlayers[i], skelDue, myPos)
     end
 
-    for plr, set in pairs(espCache) do
+    for plr, set in pairs(resolvedCaches.espCache) do
         if not plr.Parent then
-            destroyDrawingSet(set)
-            espCache[plr] = nil
+            resolvedCaches.destroyDrawingSet(set)
+            resolvedCaches.espCache[plr] = nil
         end
     end
 end
 
 local function clearChamsFor(plr)
-    local entry = champCache[plr]
+    local entry = resolvedCaches.champCache[plr]
     if not entry then return end
 
     if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
@@ -1237,7 +1597,7 @@ local function clearChamsFor(plr)
         end
     end
 
-    champCache[plr] = nil
+    resolvedCaches.champCache[plr] = nil
 end
 
 local function stripSurfaceAppearance(part, entry)
@@ -1252,20 +1612,20 @@ local function stripSurfaceAppearance(part, entry)
 end
 
 local function applyChamSkin(part, entry, resolvedMaterial)
-    if Config.Chams.Style == "Material" then
+    if resolvedCaches.Config.Chams.Style == "Material" then
         stripSurfaceAppearance(part, entry)
         if entry.originals[part] == nil then
             entry.originals[part] = part.Material
         end
-        if resolvedMaterial then part.Material = resolvedMaterial end
+        if resolvedMaterial then pcall(function() part.Material = resolvedMaterial end) end
 
-    elseif Config.Chams.Style == "Texture" and Config.Chams.TextureId ~= "" then
+    elseif resolvedCaches.Config.Chams.Style == "Texture" and resolvedCaches.Config.Chams.TextureId ~= "" then
         stripSurfaceAppearance(part, entry)
         if entry.originals[part] == nil then
             entry.originals[part] = part.Material
         end
 
-        local texture = getResolvedTexture(Config.Chams.TextureId) or ("rbxassetid://" .. Config.Chams.TextureId)
+        local texture = getResolvedTexture(resolvedCaches.Config.Chams.TextureId) or ("rbxassetid://" .. resolvedCaches.Config.Chams.TextureId)
         local appearance = entry.decals[part]
         if not appearance then
             appearance = Instance.new("SurfaceAppearance")
@@ -1278,48 +1638,75 @@ local function applyChamSkin(part, entry, resolvedMaterial)
 end
 
 local function updateGunChams(char, entry)
-    if not Config.Chams.GunEnabled then
+    if not resolvedCaches.Config.Chams.GunEnabled then
         if entry.gunHighlight then entry.gunHighlight.Enabled = false end
+        if entry.gunOriginals then
+            for part, mat in pairs(entry.gunOriginals) do
+                if part.Parent then pcall(function() part.Material = mat end) end
+            end
+            entry.gunOriginals = {}
+        end
         return
     end
     if not entry.gunHighlight then
         entry.gunHighlight = Instance.new("Highlight")
-        entry.gunHighlight.Parent = chamsFolder
+        entry.gunHighlight.Parent = resolvedCaches.chamsFolder
     end
-    entry.gunHighlight.Adornee = char:FindFirstChildOfClass("Tool")
-    entry.gunHighlight.Enabled = true
-    entry.gunHighlight.FillColor = Config.Chams.GunColor
-    entry.gunHighlight.FillTransparency = Config.Chams.GunFillTransparency
-    entry.gunHighlight.OutlineColor = Config.Chams.GunOutlineColor
+    local tool = char:FindFirstChildOfClass("Tool")
+    entry.gunHighlight.Adornee = tool
+    entry.gunHighlight.Enabled = tool ~= nil
+    entry.gunHighlight.FillColor = resolvedCaches.Config.Chams.GunColor
+    entry.gunHighlight.FillTransparency = resolvedCaches.Config.Chams.GunFillTransparency
+    entry.gunHighlight.OutlineColor = resolvedCaches.Config.Chams.GunOutlineColor
     entry.gunHighlight.OutlineTransparency = 0
     entry.gunHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+
+    if resolvedCaches.Config.Chams.GunMaterialEnabled and tool then
+        entry.gunOriginals = entry.gunOriginals or {}
+        local mat = resolvedCaches.MATERIAL_ENUM_MAP[resolvedCaches.Config.Chams.MaterialName]
+        if mat then
+            for _, part in ipairs(tool:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    if not entry.gunOriginals[part] then
+                        entry.gunOriginals[part] = part.Material
+                    end
+                    pcall(function() part.Material = mat end)
+                end
+            end
+        end
+    elseif entry.gunOriginals then
+        for part, mat in pairs(entry.gunOriginals) do
+            if part.Parent then pcall(function() part.Material = mat end) end
+        end
+        entry.gunOriginals = {}
+    end
 end
 
 local function applyChamsVisuals(char, entry, fillColor)
     entry.highlight.Adornee = char
     entry.highlight.FillColor = fillColor
 
-    entry.highlight.FillTransparency = (Config.Chams.Style == "Color") and Config.Chams.FillTransparency or 1
-    entry.highlight.OutlineColor = Config.Chams.OutlineColor
-    entry.highlight.OutlineTransparency = Config.Chams.OutlineTransparency
-    entry.highlight.DepthMode = Config.Chams.ThroughWalls
+    entry.highlight.FillTransparency = resolvedCaches.Config.Chams.FillTransparency
+    entry.highlight.OutlineColor = resolvedCaches.Config.Chams.OutlineColor
+    entry.highlight.OutlineTransparency = resolvedCaches.Config.Chams.OutlineTransparency
+    entry.highlight.DepthMode = resolvedCaches.Config.Chams.ThroughWalls
         and Enum.HighlightDepthMode.AlwaysOnTop
         or Enum.HighlightDepthMode.Occluded
 
-    if Config.Chams.Style ~= "Material" then
+    if resolvedCaches.Config.Chams.Style ~= "Material" and next(entry.originals) then
         for part, mat in pairs(entry.originals) do
             if part.Parent then pcall(function() part.Material = mat end) end
         end
         entry.originals = {}
     end
-    if Config.Chams.Style ~= "Texture" then
+    if resolvedCaches.Config.Chams.Style ~= "Texture" and next(entry.decals) then
         for _, appearance in pairs(entry.decals) do
             pcall(function() appearance:Destroy() end)
         end
         entry.decals = {}
     end
 
-    if Config.Chams.Style == "Color" then
+    if resolvedCaches.Config.Chams.Style == "Color" and next(entry.surfaceAppearances) then
         for part, sa in pairs(entry.surfaceAppearances) do
             if sa and part.Parent then
                 pcall(function() sa.Parent = part end)
@@ -1340,9 +1727,8 @@ local function applyChamsVisuals(char, entry, fillColor)
         end
 
         local resolvedMaterial = nil
-        if Config.Chams.Style == "Material" then
-            local ok, mat = pcall(function() return Enum.Material[Config.Chams.MaterialName] end)
-            resolvedMaterial = ok and mat or nil
+        if resolvedCaches.Config.Chams.Style == "Material" then
+            resolvedMaterial = resolvedCaches.MATERIAL_ENUM_MAP[resolvedCaches.Config.Chams.MaterialName]
         end
 
         for _, part in ipairs(entry.parts) do
@@ -1356,27 +1742,27 @@ local function applyChamsVisuals(char, entry, fillColor)
 end
 
 local function updateChamsFor(plr)
-    if plr == LocalPlayer or not isAlive(plr) or sameTeam(plr) then
+    if plr == resolvedCaches.LocalPlayer or not isAlive(plr) or sameTeam(plr) then
         clearChamsFor(plr)
         return
     end
 
-    local char = plr.Character
-    local entry = champCache[plr]
+    local char = getCharacterOf(plr)
+    local entry = resolvedCaches.champCache[plr]
     if not entry then
         entry = { highlight = Instance.new("Highlight"), originals = {}, decals = {}, surfaceAppearances = {}, strippedParts = {} }
-        entry.highlight.Parent = chamsFolder
-        champCache[plr] = entry
+        entry.highlight.Parent = resolvedCaches.chamsFolder
+        resolvedCaches.champCache[plr] = entry
     end
 
-    applyChamsVisuals(char, entry, Config.Chams.FillColor)
+    applyChamsVisuals(char, entry, resolvedCaches.Config.Chams.FillColor)
 end
 
-local selfChamEntry = nil
+resolvedCaches.selfChamEntry= nil
 local function clearSelfChams()
-    local entry = selfChamEntry
+    local entry = resolvedCaches.selfChamEntry
     if not entry then return end
-    selfChamEntry = nil
+    resolvedCaches.selfChamEntry = nil
 
     if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
     if entry.gunHighlight then pcall(function() entry.gunHighlight:Destroy() end) end
@@ -1394,55 +1780,105 @@ local function clearSelfChams()
 end
 
 local function updateSelfChams()
-    local char = Config.Chams.SelfEnabled and LocalPlayer.Character
+    local char = resolvedCaches.Config.Chams.SelfEnabled and resolvedCaches.LocalPlayer.Character
     if not char then
         clearSelfChams()
         return
     end
 
-    if not selfChamEntry then
-        selfChamEntry = { highlight = Instance.new("Highlight"), originals = {}, decals = {}, surfaceAppearances = {}, strippedParts = {} }
-        selfChamEntry.highlight.Parent = chamsFolder
+    if not resolvedCaches.selfChamEntry then
+        resolvedCaches.selfChamEntry = { highlight = Instance.new("Highlight"), originals = {}, decals = {}, surfaceAppearances = {}, strippedParts = {}, gunOriginals = {} }
+        resolvedCaches.selfChamEntry.highlight.Parent = resolvedCaches.chamsFolder
     end
 
-    applyChamsVisuals(char, selfChamEntry, Config.Chams.SelfColor)
+    local hl = resolvedCaches.selfChamEntry.highlight
+    hl.Adornee = char
+    hl.FillColor = resolvedCaches.Config.Chams.SelfColor
+    hl.FillTransparency = resolvedCaches.Config.Chams.SelfFillTransparency
+    hl.OutlineColor = resolvedCaches.Config.Chams.SelfOutlineColor
+    hl.OutlineTransparency = resolvedCaches.Config.Chams.SelfOutlineTransparency
+    hl.DepthMode = resolvedCaches.Config.Chams.ThroughWalls
+        and Enum.HighlightDepthMode.AlwaysOnTop
+        or Enum.HighlightDepthMode.Occluded
+
+    local entry = resolvedCaches.selfChamEntry
+    if resolvedCaches.Config.Chams.Style ~= "Material" and next(entry.originals) then
+        for part, mat in pairs(entry.originals) do
+            if part.Parent then pcall(function() part.Material = mat end) end
+        end
+        entry.originals = {}
+    end
+    if resolvedCaches.Config.Chams.Style ~= "Texture" and next(entry.decals) then
+        for _, appearance in pairs(entry.decals) do
+            pcall(function() appearance:Destroy() end)
+        end
+        entry.decals = {}
+    end
+
+    if resolvedCaches.Config.Chams.Style == "Color" and next(entry.surfaceAppearances) then
+        for part, sa in pairs(entry.surfaceAppearances) do
+            if sa and part.Parent then pcall(function() sa.Parent = part end) end
+        end
+        entry.surfaceAppearances = {}
+        entry.strippedParts = {}
+    else
+        local now = tick()
+        if not entry.parts or now - (entry.partsRefreshedAt or 0) >= 1 then
+            entry.partsRefreshedAt = now
+            local parts = {}
+            for _, inst in ipairs(char:GetDescendants()) do
+                if inst:IsA("BasePart") then table.insert(parts, inst) end
+            end
+            entry.parts = parts
+        end
+        local resolvedMaterial = resolvedCaches.Config.Chams.Style == "Material" and resolvedCaches.MATERIAL_ENUM_MAP[resolvedCaches.Config.Chams.MaterialName] or nil
+        for _, part in ipairs(entry.parts) do
+            if part.Parent then applyChamSkin(part, entry, resolvedMaterial) end
+        end
+    end
+
+    updateGunChams(char, entry)
 end
 
 local function updateChams()
 
     updateSelfChams()
 
-    if not Config.Chams.Enabled then
-        for plr in pairs(champCache) do clearChamsFor(plr) end
+    if not resolvedCaches.Config.Chams.Enabled then
+        for plr in pairs(resolvedCaches.champCache) do clearChamsFor(plr) end
         return
     end
 
-    for _, plr in ipairs(cachedPlayers) do
+    for _, plr in ipairs(resolvedCaches.cachedPlayers) do
         updateChamsFor(plr)
     end
 
-    for plr in pairs(champCache) do
+    for plr in pairs(resolvedCaches.champCache) do
         if not plr.Parent then clearChamsFor(plr) end
     end
 end
 
-local chamsCharConns = {}
+resolvedCaches.chamsCharConns= {}
 local function hookChamsCharacterReset(plr)
-    if plr == LocalPlayer or chamsCharConns[plr] then return end
-    chamsCharConns[plr] = plr.CharacterAdded:Connect(function(char)
-        if champCache[plr] then clearChamsFor(plr) end
+    if plr == resolvedCaches.LocalPlayer or resolvedCaches.chamsCharConns[plr] then return end
+    resolvedCaches.chamsCharConns[plr] = plr.CharacterAdded:Connect(function(char)
+        if resolvedCaches.champCache[plr] then clearChamsFor(plr) end
 
         task.spawn(function()
             local hum = char:WaitForChild("Humanoid", 5)
             if hum and char.Parent then
                 hum.Died:Connect(function()
                     if sameTeam(plr) then return end
-                    if Config.ESP.KillAuraEnabled then
-                        local hrp = char:FindFirstChild("HumanoidRootPart")
+                    if resolvedCaches.Config.ESP.KillAuraEnabled then
+                        local hrp = char:FindFirstChild("HumanoidRootPart", true)
                         if hrp then spawnKillAura(hrp.Position) end
                     end
-                    if Config.ESP.KillNotifyEnabled then
-                        pcall(function() Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
+                    if resolvedCaches.Config.ESP.KillNotifyEnabled then
+                        local now = tick()
+                        if now - resolvedCaches._killNotifyLastAt >= 0.5 then
+                            resolvedCaches._killNotifyLastAt = now
+                            pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
+                        end
                     end
                 end)
             end
@@ -1450,57 +1886,91 @@ local function hookChamsCharacterReset(plr)
     end)
 end
 
-for _, plr in ipairs(Players:GetPlayers()) do
+for _, plr in ipairs(resolvedCaches.Players:GetPlayers()) do
     hookChamsCharacterReset(plr)
 end
-local chamsPlayerAddedConn = Players.PlayerAdded:Connect(hookChamsCharacterReset)
+resolvedCaches.chamsPlayerAddedConn= resolvedCaches.Players.PlayerAdded:Connect(hookChamsCharacterReset)
 
-Players.PlayerAdded:Connect(function(plr)
-    table.insert(cachedPlayers, plr)
+resolvedCaches.Players.PlayerAdded:Connect(function(plr)
+    table.insert(resolvedCaches.cachedPlayers, plr)
 end)
-Players.PlayerRemoving:Connect(function(plr)
-    for i = #cachedPlayers, 1, -1 do
-        if cachedPlayers[i] == plr then table.remove(cachedPlayers, i) break end
+resolvedCaches.Players.PlayerRemoving:Connect(function(plr)
+    for i = #resolvedCaches.cachedPlayers, 1, -1 do
+        if resolvedCaches.cachedPlayers[i] == plr then table.remove(resolvedCaches.cachedPlayers, i) break end
     end
 end)
 
-local selfCharAddedConn = LocalPlayer.CharacterAdded:Connect(function()
+resolvedCaches.selfCharAddedConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
     clearSelfChams()
 end)
 
-local visibilityRaycastParams = RaycastParams.new()
-visibilityRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+resolvedCaches.visibilityRaycastParams= RaycastParams.new()
+resolvedCaches.visibilityRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
 
 local function isTargetVisible(originPos, targetPos, targetChar)
-    local myChar = LocalPlayer.Character
-    visibilityRaycastParams.FilterDescendantsInstances = myChar and { myChar } or {}
+    -- Wallbang means line of sight is irrelevant: never reject a target just
+    -- because a wall is in the way.
+    if resolvedCaches.Config.SilentAim.Wallbang then return true end
+    local myChar = resolvedCaches.LocalPlayer.Character
+    resolvedCaches.visibilityRaycastParams.FilterDescendantsInstances = myChar and { myChar } or {}
 
-    local result = workspace:Raycast(originPos, targetPos - originPos, visibilityRaycastParams)
+    local result = workspace:Raycast(originPos, targetPos - originPos, resolvedCaches.visibilityRaycastParams)
     if not result then return true end
     return targetChar ~= nil and result.Instance:IsDescendantOf(targetChar)
 end
 
-local function getClosestTarget(fovLimit, partName, requireVisible, center)
+-- Resolves the actual part a combat mode should use. "Closest" and the legacy
+-- closest-part toggle both pick the body part nearest the same cursor/center
+-- used by the FOV scan, so the HUD/tracer/crosshair agree with the shot.
+function resolvedCaches.getTargetPartFor(char, partName, useClosestPart, center)
+    if not char then return nil end
+    if not (useClosestPart or partName == "Closest") then
+        return getPart(char, partName)
+    end
+
+    local aimCenter = center or getAimCenter()
+    local best, bestDist = nil, math.huge
+    for _, inst in ipairs(char:GetDescendants()) do
+        if inst:IsA("BasePart") then
+            local ok, screenPos, onScreen = pcall(function() return w2vp(inst.Position) end)
+            if ok and onScreen and screenPos.Z >= 0 then
+                local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), aimCenter)
+                if d < bestDist then best, bestDist = inst, d end
+            end
+        end
+    end
+    return best or getPart(char, "HumanoidRootPart")
+end
+
+local function getClosestTarget(fovLimit, partName, requireVisible, center, useClosestPart)
     local best, bestDist, bestPos, bestPart = nil, math.huge, nil, nil
     center = center or getAimCenter()
-    local eyePos = Camera.CFrame.Position
+    local eyePos = resolvedCaches.Camera.CFrame.Position
+    local partsToCheck = {}
+    local closestPartMode = useClosestPart or partName == "Closest"
 
-    for _, plr in ipairs(cachedPlayers) do
-        local skip = plr == LocalPlayer or not isAlive(plr) or sameTeam(plr)
+    for _, plr in ipairs(resolvedCaches.cachedPlayers) do
+        if plr == resolvedCaches.LocalPlayer or not isAlive(plr) or sameTeamCombat(plr) then continue end
+        local charForTarget = getCharacterOf(plr)
+        if not charForTarget then continue end
 
-        local part = nil
-        if not skip then
-            local char = plr.Character
-            part = char and getPart(char, partName)
-            skip = part == nil
+        for i = #partsToCheck, 1, -1 do partsToCheck[i] = nil end
+        if closestPartMode then
+            for _, inst in ipairs(charForTarget:GetDescendants()) do
+                if inst:IsA("BasePart") then table.insert(partsToCheck, inst) end
+            end
+        else
+            local p = getPart(charForTarget, partName)
+            if p then table.insert(partsToCheck, p) end
         end
 
-        if not skip then
-            local screenPos, onScreen = w2vp(part.Position)
+        for _, part in ipairs(partsToCheck) do
+            local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
+            if not okProj then continue end
             if onScreen and screenPos.Z >= 0 then
                 local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
                 if d <= fovLimit and d < bestDist then
-                    if not requireVisible or isTargetVisible(eyePos, part.Position, plr.Character) then
+                    if not requireVisible or isTargetVisible(eyePos, part.Position, charForTarget) then
                         best, bestDist, bestPos, bestPart = plr, d, part.Position, part
                     end
                 end
@@ -1511,156 +1981,303 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center)
     return best, bestPos, bestPart
 end
 
-local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requireVisible, center)
+local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requireVisible, center, useClosestPart)
+    local aimCenter = center or getAimCenter()
+    local best, bestDist, bestPos, bestPart =
+        getClosestTarget(fovLimit, partName, requireVisible, aimCenter, useClosestPart)
+
     if not stickyEnabled then
         state.target = nil
-        return getClosestTarget(fovLimit, partName, requireVisible, center)
+        return best, bestPos, bestPart
     end
 
     if state.target then
         local plr = state.target
-        local stillValid = plr.Parent and isAlive(plr) and not sameTeam(plr)
-        local part = stillValid and plr.Character and getPart(plr.Character, partName)
+        local stillValid = plr.Parent and isAlive(plr) and not sameTeamCombat(plr)
+        local stickyChar = stillValid and getCharacterOf(plr)
+        local part = stickyChar and resolvedCaches.getTargetPartFor(stickyChar, partName, useClosestPart, aimCenter)
 
         if part then
-            local screenPos, onScreen = w2vp(part.Position)
-
-            if onScreen and screenPos.Z >= 0 then
-                if not requireVisible or isTargetVisible(Camera.CFrame.Position, part.Position, plr.Character) then
-                    return plr, part.Position, part
+            local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
+            if okProj and onScreen and screenPos.Z >= 0 then
+                local curDist = screenDistance(Vector2.new(screenPos.X, screenPos.Y), aimCenter)
+                -- Sticky only holds while the target is still inside the FOV
+                -- and not meaningfully worse than another candidate. A small
+                -- margin stops flicker when two players overlap.
+                if curDist <= fovLimit and (not best or curDist <= bestDist + 6) then
+                    if not requireVisible or isTargetVisible(resolvedCaches.Camera.CFrame.Position, part.Position, stickyChar) then
+                        return plr, part.Position, part
+                    end
                 end
             end
         end
-
-        state.target = nil
     end
 
-    local best, bestPos, bestPart = getClosestTarget(fovLimit, partName, requireVisible, center)
     state.target = best
     return best, bestPos, bestPart
 end
 
-local TI = { frame = nil, image = nil, nameLabel = nil, healthLabel = nil, visibleLabel = nil, cachedUserId = nil }
+-- Shared source for the HUD, tracer and crosshair. It uses the same FOV,
+-- target part, closest-part mode, visibility check and aim center as the
+-- combat system that would actually fire, instead of unrelated radii.
+function resolvedCaches.displayCombatTarget(useCombatLock)
+    local silent = resolvedCaches.Config.SilentAim
+    local aim = resolvedCaches.Config.Aimbot
 
+    local function insideFov(pos, sourceName)
+        if not pos then return false end
+        local radius, center
+        if sourceName == "Silent Aim" then
+            radius, center = silent.FOV, resolvedCaches.getMousePos()
+        else
+            radius, center = aim.FOV, getAimCenter()
+        end
+        local ok, sp, onScreen = pcall(function() return w2vp(pos) end)
+        return ok and onScreen and sp.Z >= 0
+            and screenDistance(Vector2.new(sp.X, sp.Y), center) <= radius
+    end
+
+    if useCombatLock ~= false then
+        local bucket, sourceName = resolvedCaches.getCombatTarget()
+        if bucket and bucket.plr and bucket.part then
+            local pos = bucket.part.Parent and bucket.part.Position or bucket.pos
+            if insideFov(pos, sourceName) then
+                return bucket.plr, pos, bucket.part, sourceName .. " Lock"
+            end
+        end
+    end
+
+    if silent.Enabled then
+        local useCP = silent.UseClosestPart or silent.TargetPart == "Closest"
+        local plr, pos, part = getClosestTarget(
+            silent.FOV, silent.TargetPart, silent.VisibleCheck,
+            resolvedCaches.getMousePos(), useCP
+        )
+        if plr then return plr, pos, part, "Silent Aim FOV" end
+    end
+
+    if aim.Enabled then
+        local useCP = aim.UseClosestPart or aim.TargetPart == "Closest"
+        local plr, pos, part = getClosestTarget(
+            aim.FOV, aim.TargetPart, aim.VisibleCheck,
+            getAimCenter(), useCP
+        )
+        if plr then return plr, pos, part, "Aimbot FOV" end
+    end
+
+    return nil
+end
+
+resolvedCaches.TI= {
+    frame = nil, image = nil, accent = nil, nameLabel = nil, healthLabel = nil,
+    healthNumberLabel = nil, distanceLabel = nil, visibleLabel = nil,
+    healthBg = nil, healthFill = nil, cachedUserId = nil,
+}
+
+-- Built with Linoria Library primitives so the HUD follows the menu theme.
 local function ensureTargetInfoPanel()
-    if TI.frame then return end
+    if resolvedCaches.TI.frame then return end
 
-    TI.frame = Library:Create('Frame', {
-        Size = UDim2.fromOffset(220, 70),
-        Position = UDim2.new(0.5, -110, 1, -110),
-        BackgroundColor3 = Library.MainColor,
-        BorderSizePixel = 0,
+    local lib = resolvedCaches.Library
+    local accent = lib.AccentColor or Color3.fromRGB(115, 138, 255)
+    local font = lib.FontColor or Color3.fromRGB(245, 245, 245)
+
+    resolvedCaches.TI.frame = lib:Create('Frame', {
+        Size = UDim2.fromOffset(250, 104),
+        Position = UDim2.new(0.5, -125, 1, -132),
+        BackgroundColor3 = lib.MainColor,
+        BorderColor3 = lib.OutlineColor,
+        BorderSizePixel = 1,
         Visible = false,
-        Parent = Library.ScreenGui,
+        Parent = lib.ScreenGui,
     })
-    Library:Create('UICorner', { CornerRadius = UDim.new(0, 4), Parent = TI.frame })
-    local frameStroke = Library:Create('UIStroke', { Color = Library.OutlineColor, Thickness = 1, Parent = TI.frame })
 
-    TI.image = Library:Create('ImageLabel', {
-        Size = UDim2.fromOffset(60, 60),
-        Position = UDim2.fromOffset(5, 5),
-        BackgroundColor3 = Library.BackgroundColor,
+    -- Slim accent strip across the top.
+    resolvedCaches.TI.accent = lib:Create('Frame', {
+        Size = UDim2.new(1, 0, 0, 3),
+        BackgroundColor3 = accent,
         BorderSizePixel = 0,
+        Parent = resolvedCaches.TI.frame,
+    })
+
+    resolvedCaches.TI.image = lib:Create('ImageLabel', {
+        Size = UDim2.fromOffset(84, 84),
+        Position = UDim2.fromOffset(8, 10),
+        BackgroundColor3 = lib.BackgroundColor,
+        BorderColor3 = lib.OutlineColor,
+        BorderSizePixel = 1,
         ScaleType = Enum.ScaleType.Crop,
         Image = "",
-        Parent = TI.frame,
+        Parent = resolvedCaches.TI.frame,
     })
-    Library:Create('UICorner', { CornerRadius = UDim.new(0, 4), Parent = TI.image })
 
-    pcall(function() Library:AddToRegistry(TI.frame, { BackgroundColor3 = 'MainColor' }, true) end)
-    pcall(function() Library:AddToRegistry(TI.image, { BackgroundColor3 = 'BackgroundColor' }, true) end)
-    pcall(function() Library:AddToRegistry(frameStroke, { Color = 'OutlineColor' }, true) end)
+    pcall(function() lib:AddToRegistry(resolvedCaches.TI.frame, { BackgroundColor3 = 'MainColor' }, true) end)
+    pcall(function() lib:AddToRegistry(resolvedCaches.TI.image, { BackgroundColor3 = 'BackgroundColor' }, true) end)
+    pcall(function() lib:AddToRegistry(resolvedCaches.TI.accent, { BackgroundColor3 = 'AccentColor' }, true) end)
 
-    TI.nameLabel = Library:CreateLabel({
-        Size = UDim2.new(1, -75, 0, 20),
-        Position = UDim2.fromOffset(70, 6),
+    resolvedCaches.TI.nameLabel = lib:CreateLabel({
+        Size = UDim2.new(1, -105, 0, 20),
+        Position = UDim2.fromOffset(100, 10),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextSize = 15,
-        Parent = TI.frame,
+        Parent = resolvedCaches.TI.frame,
     }, true)
 
-    TI.healthLabel = Library:CreateLabel({
-        Size = UDim2.new(1, -75, 0, 18),
-        Position = UDim2.fromOffset(70, 28),
+    resolvedCaches.TI.healthLabel = lib:CreateLabel({
+        Size = UDim2.new(1, -105, 0, 18),
+        Position = UDim2.fromOffset(100, 32),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextSize = 13,
-        Parent = TI.frame,
+        Parent = resolvedCaches.TI.frame,
     }, true)
 
-    TI.visibleLabel = Library:CreateLabel({
-        Size = UDim2.new(1, -75, 0, 18),
-        Position = UDim2.fromOffset(70, 48),
+    resolvedCaches.TI.distanceLabel = lib:CreateLabel({
+        Size = UDim2.new(1, -105, 0, 18),
+        Position = UDim2.fromOffset(100, 50),
         TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 13,
-        Parent = TI.frame,
+        TextSize = 12,
+        TextColor3 = font,
+        Parent = resolvedCaches.TI.frame,
     }, true)
+
+    resolvedCaches.TI.visibleLabel = lib:CreateLabel({
+        Size = UDim2.new(1, -105, 0, 18),
+        Position = UDim2.fromOffset(100, 66),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 12,
+        Parent = resolvedCaches.TI.frame,
+    }, true)
+
+    resolvedCaches.TI.healthBg = lib:Create('Frame', {
+        Size = UDim2.fromOffset(140, 14),
+        Position = UDim2.fromOffset(100, 85),
+        BackgroundColor3 = Color3.fromRGB(28, 28, 34),
+        BackgroundTransparency = 0.25,
+        BorderColor3 = lib.OutlineColor,
+        BorderSizePixel = 1,
+        Parent = resolvedCaches.TI.frame,
+    })
+
+    resolvedCaches.TI.healthFill = lib:Create('Frame', {
+        Size = UDim2.fromOffset(140, 14),
+        Position = UDim2.fromOffset(100, 85),
+        BackgroundColor3 = Color3.fromRGB(80, 220, 120),
+        BorderSizePixel = 0,
+        Parent = resolvedCaches.TI.frame,
+    })
+
+    -- HP number sits directly on top of the square health bar.
+    resolvedCaches.TI.healthNumberLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(140, 14),
+        Position = UDim2.fromOffset(100, 85),
+        Text = "100 / 100",
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextSize = 11,
+        TextStrokeTransparency = 0.55,
+        BackgroundTransparency = 1,
+        ZIndex = 3,
+        Parent = resolvedCaches.TI.frame,
+    }, true)
+    resolvedCaches.TI.healthNumberLabel.ZIndex = 3
 end
 
 local function updateTargetInfoPanel()
-    if not Config.TargetInfo.Enabled then
-        if TI.frame then TI.frame.Visible = false end
+    if not resolvedCaches.Config.TargetInfo.Enabled then
+        if resolvedCaches.TI.frame then resolvedCaches.TI.frame.Visible = false end
         return
     end
 
-    local plr, pos, part = getClosestTarget(math.huge, Config.Aimbot.TargetPart, false)
+    -- Prefer the real Silent Aim / Aimbot lock, then scan using the same FOV
+    -- and target part those systems use. This keeps the panel correct even
+    -- before a key is held.
+    local plr, pos, part, sourceName = resolvedCaches.displayCombatTarget(
+        resolvedCaches.Config.TargetInfo.UseCombatTarget
+    )
+    if not plr then
+        local aim = resolvedCaches.Config.Aimbot
+        plr, pos, part = getClosestTarget(
+            aim.FOV, aim.TargetPart, false, resolvedCaches.getMousePos(),
+            aim.UseClosestPart or aim.TargetPart == "Closest"
+        )
+        sourceName = "Look"
+    end
+
     if not (plr and pos) then
-        if TI.frame then TI.frame.Visible = false end
-        TI.cachedUserId = nil
+        if resolvedCaches.TI.frame then resolvedCaches.TI.frame.Visible = false end
+        resolvedCaches.TI.cachedUserId = nil
         return
     end
 
     ensureTargetInfoPanel()
-    TI.frame.Visible = true
+    resolvedCaches.TI.frame.Visible = true
 
-    local char = plr.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local char = getCharacterOf(plr)
+    local hum = char and char:FindFirstChildOfClass("Humanoid", true)
+    local maxHp = hum and hum.MaxHealth or 100
+    local hp = hum and math.clamp(hum.Health, 0, maxHp) or 0
+    local ratio = math.clamp(hp / math.max(maxHp, 1), 0, 1)
 
-    TI.nameLabel.Text = plr.Name
-    TI.healthLabel.Text = hum
-        and ("HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth))
-        or "HP: ?"
+    local hpText = hum and (math.floor(hp) .. " / " .. math.floor(maxHp)) or "? / ?"
+    resolvedCaches.TI.nameLabel.Text = plr.Name
+    resolvedCaches.TI.healthLabel.Text = hum and ("HP: " .. hpText) or "HP: ?"
+    resolvedCaches.TI.healthNumberLabel.Text = hpText
 
-    local visible = isTargetVisible(Camera.CFrame.Position, pos, char)
-    TI.visibleLabel.Text = visible and "Visible" or "Not Visible"
-    TI.visibleLabel.TextColor3 = visible and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(220, 70, 70)
+    resolvedCaches.TI.healthFill.Size = UDim2.fromOffset(math.max(1, 140 * ratio), 14)
+    resolvedCaches.TI.healthFill.BackgroundColor3 = ratio > 0.6
+        and Color3.fromRGB(80, 220, 120)
+        or (ratio > 0.3 and Color3.fromRGB(245, 190, 70) or Color3.fromRGB(235, 75, 75))
 
-    if TI.cachedUserId ~= plr.UserId then
-        TI.cachedUserId = plr.UserId
+    local distanceText = ""
+    if resolvedCaches.Config.TargetInfo.ShowDistance then
+        distanceText = math.floor((pos - resolvedCaches.Camera.CFrame.Position).Magnitude + 0.5) .. "m"
+    end
+    resolvedCaches.TI.distanceLabel.Text = distanceText
+
+    local visible = isTargetVisible(resolvedCaches.Camera.CFrame.Position, pos, char)
+    local status = visible and "Visible" or "No LOS"
+    if resolvedCaches.Config.TargetInfo.ShowSource then
+        resolvedCaches.TI.visibleLabel.Text = tostring(sourceName or "Look") .. "  |  " .. status
+    else
+        resolvedCaches.TI.visibleLabel.Text = status
+    end
+    resolvedCaches.TI.visibleLabel.TextColor3 = visible and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(235, 90, 90)
+
+    if resolvedCaches.TI.cachedUserId ~= plr.UserId then
+        resolvedCaches.TI.cachedUserId = plr.UserId
         local userId = plr.UserId
         task.spawn(function()
             local ok, content = pcall(function()
-                return Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+                return resolvedCaches.Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
             end)
-            if ok and content and TI.cachedUserId == userId then
-                TI.image.Image = content
+            if ok and content and resolvedCaches.TI.cachedUserId == userId then
+                resolvedCaches.TI.image.Image = content
             end
         end)
     end
 end
 
-local lastFireTime = 0
-
 local function registerShotAttempt()
-    lastFireTime = tick()
+    resolvedCaches.lastFireTime = tick()
 end
 
 local function updateCameraFOV()
-    if Config.Camera.FOVEnabled then
-        Camera.FieldOfView = Config.Camera.FOV
+    if resolvedCaches.Config.Camera.FOVEnabled then
+        resolvedCaches.Camera.FieldOfView = resolvedCaches.Config.Camera.FOV
     end
 end
 
 local function updateCameraStretch()
-    if not Config.CameraStretch.Enabled then return end
-    Camera.CFrame = Camera.CFrame * CFrame.new(
+    if not resolvedCaches.Config.CameraStretch.Enabled then return end
+    resolvedCaches.Camera.CFrame = resolvedCaches.Camera.CFrame * CFrame.new(
         0, 0, 0,
-        Config.CameraStretch.X, 0, 0,
-        0, Config.CameraStretch.Y, 0,
+        resolvedCaches.Config.CameraStretch.X, 0, 0,
+        0, resolvedCaches.Config.CameraStretch.Y, 0,
         0, 0, 1
     )
 end
 
-local SKY_PRESETS = {
+resolvedCaches.SKY_PRESETS= {
     Sunset           = "5186800496",
     Night            = "15803128405",
     Space            = "136402262",
@@ -1672,27 +2289,27 @@ local SKY_PRESETS = {
     NightAlt         = "741300412",
     SunsetAlt        = "97016238",
 }
-local resolvedSkyCache = {}
+resolvedCaches.resolvedSkyCache= {}
 
-local originalSky = Lighting:FindFirstChildOfClass("Sky")
-local customSkyInstance = nil
+resolvedCaches.originalSky= resolvedCaches.Lighting:FindFirstChildOfClass("Sky")
+resolvedCaches.customSkyInstance= nil
 
 local function clearCustomSky()
-    if customSkyInstance then
-        pcall(function() customSkyInstance:Destroy() end)
-        customSkyInstance = nil
+    if resolvedCaches.customSkyInstance then
+        pcall(function() resolvedCaches.customSkyInstance:Destroy() end)
+        resolvedCaches.customSkyInstance = nil
     end
-    if originalSky and not originalSky.Parent then
-        pcall(function() originalSky.Parent = Lighting end)
+    if resolvedCaches.originalSky and not resolvedCaches.originalSky.Parent then
+        pcall(function() resolvedCaches.originalSky.Parent = resolvedCaches.Lighting end)
     end
 end
 
 local function applyCustomSky()
     clearCustomSky()
-    if not (Config.World.SkyEnabled and Config.World.SkyCustomId ~= "") then return end
+    if not (resolvedCaches.Config.World.SkyEnabled and resolvedCaches.Config.World.SkyCustomId ~= "") then return end
 
-    local assetId = Config.World.SkyCustomId
-    local template = resolvedSkyCache[assetId]
+    local assetId = resolvedCaches.Config.World.SkyCustomId
+    local template = resolvedCaches.resolvedSkyCache[assetId]
     if template == nil then
         local numId = tonumber(assetId)
         template = (numId and loadAssetModel(numId)) or false
@@ -1700,10 +2317,8 @@ local function applyCustomSky()
 
             template = template:IsA("Sky") and template or template:FindFirstChildWhichIsA("Sky", true)
         end
-        resolvedSkyCache[assetId] = template or false
+        resolvedCaches.resolvedSkyCache[assetId] = template or false
         if not template then
-            warn("[BrutalPvP] couldn't load sky asset " .. tostring(assetId)
-                .. " — tried InsertService:LoadAsset and game:GetObjects, and found no Sky instance either way.")
         end
     end
     if not template then return end
@@ -1712,98 +2327,120 @@ local function applyCustomSky()
     for _, inst in ipairs(clone:GetDescendants()) do
         if inst:IsA("Script") or inst:IsA("LocalScript") then inst:Destroy() end
     end
-    if originalSky then originalSky.Parent = nil end
-    clone.Parent = Lighting
-    customSkyInstance = clone
+    if resolvedCaches.originalSky then resolvedCaches.originalSky.Parent = nil end
+    clone.Parent = resolvedCaches.Lighting
+    resolvedCaches.customSkyInstance = clone
 end
 
 local function updateWorld()
-    local W = Config.World
+    local W = resolvedCaches.Config.World
 
     if W.Fullbright then
-        Lighting.Brightness = 2
-        Lighting.ClockTime = W.ClockTime
-        Lighting.GlobalShadows = false
-        Lighting.Ambient = Color3.new(1, 1, 1)
-        Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
+        resolvedCaches.Lighting.Brightness = 2
+        resolvedCaches.Lighting.ClockTime = W.ClockTime
+        resolvedCaches.Lighting.GlobalShadows = false
+        resolvedCaches.Lighting.Ambient = Color3.new(1, 1, 1)
+        resolvedCaches.Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
     end
 
     if W.NoFog then
-        Lighting.FogStart = 100000
-        Lighting.FogEnd = 100000
+        resolvedCaches.Lighting.FogStart = 100000
+        resolvedCaches.Lighting.FogEnd = 100000
     elseif W.FogEnabled then
-        Lighting.FogColor = W.FogColor
-        Lighting.FogStart = W.FogStart
-        Lighting.FogEnd = W.FogEnd
+        resolvedCaches.Lighting.FogColor = W.FogColor
+        resolvedCaches.Lighting.FogStart = W.FogStart
+        resolvedCaches.Lighting.FogEnd = W.FogEnd
     end
 
     if W.NoAtmosphere then
-        local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+        local atm = resolvedCaches.Lighting:FindFirstChildOfClass("Atmosphere")
         if atm then
-            removedAtmosphere = atm
+            resolvedCaches.removedAtmosphere = atm
             atm.Parent = nil
         end
-    elseif removedAtmosphere then
-        removedAtmosphere.Parent = Lighting
-        removedAtmosphere = nil
+    elseif resolvedCaches.removedAtmosphere then
+        resolvedCaches.removedAtmosphere.Parent = resolvedCaches.Lighting
+        resolvedCaches.removedAtmosphere = nil
     end
 
     if W.AtmosphereEnabled then
-        local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+        local atm = resolvedCaches.Lighting:FindFirstChildOfClass("Atmosphere")
         if not atm then
             atm = Instance.new("Atmosphere")
-            atm.Parent = Lighting
+            atm.Parent = resolvedCaches.Lighting
         end
         atm.Density = W.AtmosphereDensity
         atm.Haze = W.AtmosphereHaze
         atm.Glare = W.AtmosphereGlare
         atm.Color = W.AtmosphereColor
     end
+
+    if W.GlobalShadowsOff then
+        resolvedCaches.Lighting.GlobalShadows = false
+    end
+
+    if W.BrightnessEnabled then
+        resolvedCaches.Lighting.Brightness = W.BrightnessValue
+    end
+
+    if W.AmbientEnabled then
+        resolvedCaches.Lighting.Ambient = W.AmbientColor
+        resolvedCaches.Lighting.OutdoorAmbient = W.AmbientColor
+    end
+
+    if W.GravityEnabled then
+        workspace.Gravity = W.GravityValue
+    end
 end
 
 local function restoreFullbright()
-    Lighting.Brightness = originalLighting.Brightness
-    Lighting.ClockTime = originalLighting.ClockTime
-    Lighting.GlobalShadows = originalLighting.GlobalShadows
-    Lighting.Ambient = originalLighting.Ambient
-    Lighting.OutdoorAmbient = originalLighting.OutdoorAmbient
+    resolvedCaches.Lighting.Brightness = resolvedCaches.originalLighting.Brightness
+    resolvedCaches.Lighting.ClockTime = resolvedCaches.originalLighting.ClockTime
+    resolvedCaches.Lighting.GlobalShadows = resolvedCaches.originalLighting.GlobalShadows
+    resolvedCaches.Lighting.Ambient = resolvedCaches.originalLighting.Ambient
+    resolvedCaches.Lighting.OutdoorAmbient = resolvedCaches.originalLighting.OutdoorAmbient
 end
 
 local function restoreFog()
-    Lighting.FogStart = originalLighting.FogStart
-    Lighting.FogEnd = originalLighting.FogEnd
-    Lighting.FogColor = originalLighting.FogColor
+    resolvedCaches.Lighting.FogStart = resolvedCaches.originalLighting.FogStart
+    resolvedCaches.Lighting.FogEnd = resolvedCaches.originalLighting.FogEnd
+    resolvedCaches.Lighting.FogColor = resolvedCaches.originalLighting.FogColor
 end
 
 local function restoreWorld()
     restoreFullbright()
     restoreFog()
     clearCustomSky()
-    local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+    workspace.Gravity = resolvedCaches.originalGravity
+    restoreDecals()
+    local atm = resolvedCaches.Lighting:FindFirstChildOfClass("Atmosphere")
     if atm then
-        if originalAtmosphereProps then
-            atm.Density = originalAtmosphereProps.Density
-            atm.Haze = originalAtmosphereProps.Haze
-            atm.Glare = originalAtmosphereProps.Glare
-            atm.Color = originalAtmosphereProps.Color
-            atm.Decay = originalAtmosphereProps.Decay
+        if resolvedCaches.originalAtmosphereProps then
+            atm.Density = resolvedCaches.originalAtmosphereProps.Density
+            atm.Haze = resolvedCaches.originalAtmosphereProps.Haze
+            atm.Glare = resolvedCaches.originalAtmosphereProps.Glare
+            atm.Color = resolvedCaches.originalAtmosphereProps.Color
+            atm.Decay = resolvedCaches.originalAtmosphereProps.Decay
         else
             atm:Destroy()
         end
     end
-    if removedAtmosphere then
-        removedAtmosphere.Parent = Lighting
-        removedAtmosphere = nil
+    if resolvedCaches.removedAtmosphere then
+        resolvedCaches.removedAtmosphere.Parent = resolvedCaches.Lighting
+        resolvedCaches.removedAtmosphere = nil
     end
 end
 
 local function updateAntiAim()
-    if not Config.AntiAim.Enabled then return end
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not resolvedCaches.Config.AntiAim.Enabled then return end
+    -- Fake Lag owns the rig while it is active; letting Anti-Aim write the real
+    -- root part too would desync the server view and snap the caught-up body.
+    if resolvedCaches.Config.FakeLag.Enabled and resolvedCaches._fakeLagState.active then return end
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
 
-    local AA = Config.AntiAim
+    local AA = resolvedCaches.Config.AntiAim
     if AA.Mode ~= "Desync" and AA.jitterOffset then
 
         AA.jitterOffset = nil
@@ -1826,7 +2463,7 @@ local function updateAntiAim()
             AA.lastDesyncPick = now
             AA.desyncOffset = math.rad((math.random() * 2 - 1) * AA.DesyncRange)
         end
-        local _, camYaw = Camera.CFrame:ToEulerAnglesYXZ()
+        local _, camYaw = resolvedCaches.Camera.CFrame:ToEulerAnglesYXZ()
         hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, camYaw + (AA.desyncOffset or 0), 0)
 
         if AA.PositionJitterEnabled then
@@ -1843,12 +2480,12 @@ local function updateAntiAim()
         end
     elseif AA.Mode == "Reverse" then
 
-        local cf = Camera.CFrame
+        local cf = resolvedCaches.Camera.CFrame
         local moveDir = Vector3.new()
-        if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir = moveDir + cf.LookVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir = moveDir - cf.LookVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir = moveDir - cf.RightVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir = moveDir + cf.RightVector end
+        if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir = moveDir + cf.LookVector end
+        if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir = moveDir - cf.LookVector end
+        if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir = moveDir - cf.RightVector end
+        if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir = moveDir + cf.RightVector end
         moveDir = Vector3.new(moveDir.X, 0, moveDir.Z)
 
         if moveDir.Magnitude > 0.05 then
@@ -1860,77 +2497,492 @@ local function updateAntiAim()
     end
 end
 
-local originalWalkSpeed = nil
-local flightVelocity = nil
+resolvedCaches.originalWalkSpeed= nil
+resolvedCaches.originalJumpHeight= nil
+resolvedCaches.flightVelocity= nil
+resolvedCaches.flightAttachment= nil
 
 local function updateSpeed()
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid", true)
     if not hum then return end
 
-    if Config.Movement.SpeedEnabled then
-        if originalWalkSpeed == nil then originalWalkSpeed = hum.WalkSpeed end
-        hum.WalkSpeed = Config.Movement.Speed
-    elseif originalWalkSpeed ~= nil then
-        hum.WalkSpeed = originalWalkSpeed
-        originalWalkSpeed = nil
+    if resolvedCaches.Config.Movement.SpeedEnabled then
+        if resolvedCaches.originalWalkSpeed == nil then resolvedCaches.originalWalkSpeed = hum.WalkSpeed end
+        hum.WalkSpeed = resolvedCaches.Config.Movement.Speed
+    elseif resolvedCaches.originalWalkSpeed ~= nil then
+        hum.WalkSpeed = resolvedCaches.originalWalkSpeed
+        resolvedCaches.originalWalkSpeed = nil
+    end
+end
+
+local function updateJumpBoost()
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid", true)
+    if not hum then return end
+    if resolvedCaches.Config.Movement.JumpBoostEnabled then
+        if resolvedCaches.originalJumpHeight == nil then resolvedCaches.originalJumpHeight = hum.JumpHeight end
+        hum.JumpHeight = resolvedCaches.Config.Movement.JumpHeight
+    elseif resolvedCaches.originalJumpHeight ~= nil then
+        hum.JumpHeight = resolvedCaches.originalJumpHeight
+        resolvedCaches.originalJumpHeight = nil
+    end
+end
+
+local function updateNoclip()
+    if not resolvedCaches.Config.Movement.NoclipEnabled then return end
+    local char = resolvedCaches.LocalPlayer.Character
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = false
+        end
+    end
+end
+
+-- MoveSploit: ghost through walls then snap back to saved position on deactivate
+resolvedCaches.moveSploitSavedPos= nil
+resolvedCaches.moveSploitActive= false
+resolvedCaches.moveSploitKeyWasHeld= false
+
+local function activateMoveSploit()
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
+    if not hrp then return end
+    resolvedCaches.moveSploitSavedPos = hrp.Position
+    resolvedCaches.moveSploitActive   = true
+    resolvedCaches.Config.Movement.MoveSploitEnabled = true
+end
+
+local function deactivateMoveSploit()
+    resolvedCaches.moveSploitActive = false
+    resolvedCaches.Config.Movement.MoveSploitEnabled = false
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
+    if hrp and resolvedCaches.moveSploitSavedPos then
+        hrp.CFrame = CFrame.new(resolvedCaches.moveSploitSavedPos)
+    end
+    resolvedCaches.moveSploitSavedPos = nil
+    -- Restore collision on character
+    if char then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = true
+            end
+        end
+    end
+end
+
+local function updateMoveSploit()
+    local key = Options and Options.MoveSploitKey
+    local held = key and key:GetState() or false
+    if held ~= resolvedCaches.moveSploitKeyWasHeld then
+        resolvedCaches.moveSploitKeyWasHeld = held
+        if held then
+            activateMoveSploit()
+        else
+            deactivateMoveSploit()
+        end
+    end
+    if not resolvedCaches.Config.Movement.MoveSploitEnabled then return end
+    local char = resolvedCaches.LocalPlayer.Character
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = false
+        end
     end
 end
 
 local function clearFlight()
-    if flightVelocity then
-        pcall(function() flightVelocity:Destroy() end)
-        flightVelocity = nil
+    if resolvedCaches.flightVelocity then
+        pcall(function() resolvedCaches.flightVelocity:Destroy() end)
+        resolvedCaches.flightVelocity = nil
     end
+    if resolvedCaches.flightAttachment then
+        pcall(function() resolvedCaches.flightAttachment:Destroy() end)
+        resolvedCaches.flightAttachment = nil
+    end
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid", true)
+    if hum then pcall(function() hum.PlatformStand = false end) end
+end
+
+-- Fake lag / desync state. The server-visible character stays at serverCF while
+-- a local-only body and the camera follow localCF. FireServer packets are never
+-- held, so shooting keeps working during the desync window.
+resolvedCaches._fakeLagState = {
+    counter = 0, frozenCF = nil, releasing = false, releaseCount = 0,
+    active = false, phase = "Off", mode = "Server Desync",
+    char = nil, serverCF = nil, localCF = nil, lastTick = tick(),
+    fakeRoot = nil, clone = nil, offsets = {}, hidden = {},
+    originalCameraSubject = nil, verticalVel = 0,
+}
+
+resolvedCaches.lagPanel = {
+    frame = nil, title = nil, method = nil, state = nil, view = nil, shots = nil,
+}
+
+function resolvedCaches.fakeLagRestoreReal(st)
+    for part, value in pairs(st.hidden) do
+        pcall(function() part.LocalTransparencyModifier = value end)
+        st.hidden[part] = nil
+    end
+end
+
+function resolvedCaches.fakeLagCleanup(st, hrp)
+    resolvedCaches.fakeLagRestoreReal(st)
+
+    if st.fakeRoot and resolvedCaches.Camera.CameraSubject == st.fakeRoot then
+        pcall(function() resolvedCaches.Camera.CameraSubject = st.originalCameraSubject end)
+    end
+
+    if hrp and st.localCF then
+        -- Let the server catch up to where the local body actually ended up.
+        pcall(function() hrp.CFrame = st.localCF end)
+    end
+
+    if st.clone then pcall(function() st.clone:Destroy() end) end
+    if st.fakeRoot then pcall(function() st.fakeRoot:Destroy() end) end
+
+    for part in pairs(st.offsets) do st.offsets[part] = nil end
+    st.clone, st.fakeRoot, st.originalCameraSubject = nil, nil, nil
+    st.serverCF, st.localCF = nil, nil
+    st.active, st.releasing = false, false
+    st.counter, st.releaseCount, st.verticalVel = 0, 0, 0
+    st.phase = "Off"
+end
+
+function resolvedCaches.fakeLagEnsurePanel()
+    if resolvedCaches.lagPanel.frame then return end
+    local lib = resolvedCaches.Library
+    local panel = resolvedCaches.lagPanel
+
+    panel.frame = lib:Create('Frame', {
+        Size = UDim2.fromOffset(250, 96),
+        Position = UDim2.new(0, 12, 1, -122),
+        BackgroundColor3 = lib.MainColor,
+        BorderColor3 = lib.OutlineColor,
+        BorderSizePixel = 1,
+        Visible = false,
+        Parent = lib.ScreenGui,
+    })
+    pcall(function() lib:AddToRegistry(panel.frame, { BackgroundColor3 = 'MainColor' }, true) end)
+
+    local function addLine(name, y, size, color)
+        panel[name] = lib:CreateLabel({
+            Size = UDim2.fromOffset(234, size),
+            Position = UDim2.fromOffset(8, y),
+            Text = "",
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextSize = 12,
+            TextColor3 = color or (lib.FontColor or Color3.fromRGB(245, 245, 245)),
+            BackgroundTransparency = 1,
+            Parent = panel.frame,
+        }, true)
+    end
+
+    addLine("title", 7, 16, lib.AccentColor)
+    addLine("method", 24, 15)
+    addLine("state", 41, 15)
+    addLine("view", 58, 15)
+    addLine("shots", 75, 15)
+end
+
+function resolvedCaches.fakeLagSetStatus(st, methodText, viewText, shotsText)
+    local stateText = st.phase .. "  " .. math.floor(st.counter) .. "/" .. math.floor(resolvedCaches.Config.FakeLag.Intensity) .. "f"
+    local show = resolvedCaches.Config.FakeLag.ShowStatus
+
+    if show then
+        resolvedCaches.fakeLagEnsurePanel()
+        local p = resolvedCaches.lagPanel
+        p.frame.Visible = true
+        p.title.Text = "FAKE LAG / DESYNC"
+        p.method.Text = "Method: " .. methodText
+        p.state.Text = "State: " .. stateText
+        p.view.Text = viewText
+        p.shots.Text = shotsText
+    elseif resolvedCaches.lagPanel.frame then
+        resolvedCaches.lagPanel.frame.Visible = false
+    end
+
+    pcall(function() if resolvedCaches.lagMenuMethod then resolvedCaches.lagMenuMethod:SetText("Method: " .. methodText) end end)
+    pcall(function() if resolvedCaches.lagMenuState then resolvedCaches.lagMenuState:SetText("State: " .. stateText) end end)
+    pcall(function() if resolvedCaches.lagMenuView then resolvedCaches.lagMenuView:SetText(viewText) end end)
+    pcall(function() if resolvedCaches.lagMenuShots then resolvedCaches.lagMenuShots:SetText(shotsText) end end)
+end
+
+function resolvedCaches.fakeLagStart(st, char, hrp, hum, mode)
+    st.char, st.mode = char, mode
+    st.counter, st.releasing, st.releaseCount = 0, false, 0
+    st.active = true
+    st.phase = "HOLDING"
+    st.lastTick = tick()
+    st.verticalVel = 0
+
+    if mode ~= "Server Desync" then
+        st.serverCF = hrp.CFrame
+        st.localCF = hrp.CFrame
+        st.phase = "HOLDING"
+        return
+    end
+
+    st.serverCF = hrp.CFrame
+    st.localCF = hrp.CFrame
+    st.originalCameraSubject = resolvedCaches.Camera.CameraSubject
+
+    pcall(function()
+        st.fakeRoot = Instance.new("Part")
+        st.fakeRoot.Name = "TNDFakeLagRoot"
+        st.fakeRoot.Archivable = false
+        st.fakeRoot.Size = Vector3.new(2, 1, 2)
+        st.fakeRoot.Transparency = 1
+        st.fakeRoot.CanCollide = false
+        st.fakeRoot.Anchored = true
+        st.fakeRoot.CFrame = st.localCF
+        st.fakeRoot.Parent = workspace
+    end)
+
+    if st.fakeRoot then
+        local oldArchivable = char.Archivable
+        local okClone, clone = pcall(function()
+            char.Archivable = false
+            local c = char:Clone()
+            char.Archivable = oldArchivable
+            return c
+        end)
+        if not okClone then pcall(function() char.Archivable = oldArchivable end) end
+
+        if okClone and clone then
+            clone.Name = "TNDFakeLagBody"
+            clone.Archivable = false
+            local rootInv = st.serverCF:inverse()
+            for _, obj in ipairs(clone:GetDescendants()) do
+                if obj:IsA("LuaContainer") then
+                    obj:Destroy()
+                elseif obj:IsA("BasePart") then
+                    pcall(function()
+                        obj.CanCollide = false
+                        obj.Anchored = true
+                        obj.LocalTransparencyModifier = 0
+                    end)
+                    st.offsets[obj] = rootInv * obj.CFrame
+                end
+            end
+            local cloneHum = clone:FindFirstChildOfClass("Humanoid", true)
+            if cloneHum then
+                pcall(function()
+                    cloneHum.PlatformStand = true
+                    cloneHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+                end)
+            end
+            clone.Parent = workspace
+            st.clone = clone
+        end
+    end
+
+    -- Hide the real body only on this client. The server keeps rendering the
+    -- frozen copy of it, which is what makes this read as server-side lag.
+    for _, obj in ipairs(char:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            st.hidden[obj] = obj.LocalTransparencyModifier
+            pcall(function() obj.LocalTransparencyModifier = 1 end)
+        end
+    end
+
+    pcall(function() hrp.CFrame = st.serverCF end)
+    if st.fakeRoot then
+        pcall(function() resolvedCaches.Camera.CameraSubject = st.fakeRoot end)
+    end
+end
+
+function resolvedCaches.fakeLagStepLocal(st, hrp, hum, dt)
+    local moveDir = hum and hum.MoveDirection or Vector3.new(0, 0, 0)
+    if typeof(moveDir) ~= "Vector3" then moveDir = Vector3.new(0, 0, 0) end
+    if moveDir.Magnitude > 1 then moveDir = moveDir.Unit end
+
+    local cfg = resolvedCaches.Config.Movement
+    local speed = cfg.SpeedEnabled and cfg.Speed or (hum and hum.WalkSpeed or 16)
+    local vel = moveDir * speed
+    local UIS = resolvedCaches.UserInputService
+
+    if cfg.FlightEnabled then
+        local up = 0
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then up = up + 1 end
+        if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.C) then up = up - 1 end
+        st.verticalVel = up * cfg.FlightSpeed
+    else
+        local okState, state = pcall(function() return hum and hum:GetState() end)
+        local grounded = okState and (state == Enum.HumanoidStateType.Running
+            or state == Enum.HumanoidStateType.Landed) or false
+        if UIS:IsKeyDown(Enum.KeyCode.Space) and grounded then
+            st.verticalVel = cfg.JumpBoostEnabled and cfg.JumpHeight or math.max(50, hum.JumpPower or 50)
+        end
+        st.verticalVel = st.verticalVel - workspace.Gravity * dt
+    end
+
+    vel = vel + Vector3.new(0, st.verticalVel, 0)
+    st.localCF = st.localCF + vel * dt
+
+    local floorY = st.serverCF and st.serverCF.Position.Y or st.localCF.Position.Y
+    if st.localCF.Position.Y < floorY then
+        st.localCF = CFrame.new(Vector3.new(st.localCF.Position.X, floorY, st.localCF.Position.Z))
+        st.verticalVel = 0
+    end
+
+    local _, camYaw = resolvedCaches.Camera.CFrame:ToEulerAnglesYXZ()
+    st.localCF = CFrame.new(st.localCF.Position) * CFrame.Angles(0, camYaw, 0)
+
+    if st.fakeRoot then pcall(function() st.fakeRoot.CFrame = st.localCF end) end
+    for part, offset in pairs(st.offsets) do
+        if part.Parent then pcall(function() part.CFrame = st.localCF * offset end) end
+    end
+
+    -- The real body is hidden locally; keep it pinned for the server.
+    pcall(function() hrp.CFrame = st.serverCF end)
+end
+
+local function updateFakeLag()
+    local cfg = resolvedCaches.Config.FakeLag
+    local st = resolvedCaches._fakeLagState
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
+    local hum = char and char:FindFirstChildOfClass("Humanoid", true)
+
+    local now = tick()
+    local dt = math.clamp(now - (st.lastTick or now), 0, 0.1)
+    st.lastTick = now
+
+    if not cfg.Enabled then
+        if st.active then resolvedCaches.fakeLagCleanup(st, hrp) end
+        resolvedCaches.fakeLagSetStatus(st, "Off", "You: normal", "Shots: normal")
+        return
+    end
+
+    if not (char and hrp and hum) then
+        if st.active then resolvedCaches.fakeLagCleanup(st, hrp) end
+        resolvedCaches.fakeLagSetStatus(st, "Waiting for character", "You: normal", "Shots: normal")
+        return
+    end
+
+    if st.active and st.char ~= char then
+        resolvedCaches.fakeLagCleanup(st, hrp)
+    end
+
+    local mode = cfg.Method == "Client Freeze" and "Client Freeze" or "Server Desync"
+    local methodText = mode == "Server Desync"
+        and "Server Desync (local body / frozen server view)"
+        or "Client Freeze (you also lag)"
+
+    if not st.active then
+        resolvedCaches.fakeLagStart(st, char, hrp, hum, mode)
+    end
+
+    local shotsText = resolvedCaches.wallbang.active()
+        and "Shots: allowed + through walls"
+        or "Shots: allowed (desync active)"
+    local viewText = st.mode == "Server Desync"
+        and "You: moving  |  Server: frozen"
+        or "You: frozen  |  Server: frozen"
+
+    if st.releasing then
+        st.releaseCount = st.releaseCount - 1
+        if st.releaseCount <= 0 then
+            resolvedCaches.fakeLagCleanup(st, hrp)
+            st.phase = "CATCH-UP"
+            resolvedCaches.fakeLagSetStatus(st, methodText, "You: synced  |  Server: caught up", "Shots: allowed")
+            return
+        end
+        st.phase = "CATCH-UP"
+        resolvedCaches.fakeLagSetStatus(st, methodText, viewText, shotsText)
+        return
+    end
+
+    st.counter = st.counter + 1
+
+    if st.mode == "Server Desync" then
+        resolvedCaches.fakeLagStepLocal(st, hrp, hum, dt)
+    else
+        pcall(function() hrp.CFrame = st.serverCF end)
+    end
+
+    if st.counter >= math.max(1, math.floor(cfg.Intensity)) then
+        st.releasing = true
+        st.releaseCount = math.max(1, math.floor(cfg.ReleaseFrames or 3))
+        if st.mode == "Server Desync" then
+            resolvedCaches.fakeLagRestoreReal(st)
+            if st.fakeRoot and resolvedCaches.Camera.CameraSubject == st.fakeRoot then
+                pcall(function() resolvedCaches.Camera.CameraSubject = st.originalCameraSubject end)
+            end
+            if st.clone then pcall(function() st.clone:Destroy() end) end
+            if st.fakeRoot then pcall(function() st.fakeRoot:Destroy() end) end
+            st.clone, st.fakeRoot = nil, nil
+            for part in pairs(st.offsets) do st.offsets[part] = nil end
+            pcall(function() hrp.CFrame = st.localCF end)
+        end
+        st.counter = 0
+    end
+
+    resolvedCaches.fakeLagSetStatus(st, methodText, viewText, shotsText)
 end
 
 local function updateFlight()
-    if not Config.Movement.FlightEnabled then
+    if not resolvedCaches.Config.Movement.FlightEnabled then
         clearFlight()
         return
     end
 
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart", true)
+    local hum  = char and char:FindFirstChildOfClass("Humanoid", true)
+    if not hrp or not hum then
         clearFlight()
         return
     end
 
-    if not flightVelocity or flightVelocity.Parent ~= hrp then
+    if not resolvedCaches.flightVelocity or resolvedCaches.flightVelocity.Parent ~= hrp then
         clearFlight()
-        flightVelocity = Instance.new("BodyVelocity")
-        flightVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
-        flightVelocity.Velocity = Vector3.zero
-        flightVelocity.Parent = hrp
+        resolvedCaches.flightAttachment = Instance.new("Attachment")
+        resolvedCaches.flightAttachment.Parent = hrp
+
+        -- LinearVelocity is not in Framebreak's InjectedMovers scan list
+        resolvedCaches.flightVelocity = Instance.new("LinearVelocity")
+        resolvedCaches.flightVelocity.Attachment0 = resolvedCaches.flightAttachment
+        resolvedCaches.flightVelocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+        resolvedCaches.flightVelocity.MaxForce = math.huge
+        resolvedCaches.flightVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
+        resolvedCaches.flightVelocity.VectorVelocity = Vector3.zero
+        resolvedCaches.flightVelocity.Parent = hrp
     end
+
+    pcall(function() hum.PlatformStand = true end)
 
     local dir = Vector3.zero
-    local cf = Camera.CFrame
-    if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cf.LookVector end
-    if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cf.LookVector end
-    if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cf.RightVector end
-    if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cf.RightVector end
-    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
+    local cf  = resolvedCaches.Camera.CFrame
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cf.LookVector end
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cf.LookVector end
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cf.RightVector end
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cf.RightVector end
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+    if resolvedCaches.UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
 
-    flightVelocity.Velocity = (dir.Magnitude > 0) and (dir.Unit * Config.Movement.FlightSpeed) or Vector3.zero
+    resolvedCaches.flightVelocity.VectorVelocity = (dir.Magnitude > 0) and (dir.Unit * resolvedCaches.Config.Movement.FlightSpeed) or Vector3.zero
 end
 
-local emoteTrack = nil
+resolvedCaches.emoteTrack= nil
 
 local function stopEmote()
-    if emoteTrack then
-        pcall(function() emoteTrack:Stop(0) end)
-        pcall(function() emoteTrack:Destroy() end)
+    if resolvedCaches.emoteTrack then
+        pcall(function() resolvedCaches.emoteTrack:Stop(0) end)
+        pcall(function() resolvedCaches.emoteTrack:Destroy() end)
     end
-    emoteTrack = nil
+    resolvedCaches.emoteTrack = nil
 end
 
 local function resolveEmoteAnimation(id)
     local animation = nil
 
-    local okModel, model = pcall(function() return InsertService:LoadAsset(tonumber(id)) end)
+    local okModel, model = pcall(function() return resolvedCaches.InsertService:LoadAsset(tonumber(id)) end)
     if okModel and model then
         local found = model:FindFirstChildWhichIsA("Animation", true)
         if found then
@@ -1968,10 +3020,10 @@ end
 
 local function loadEmote()
     stopEmote()
-    if not (Config.Emote.Enabled and Config.Emote.Id ~= "") then return end
+    if not (resolvedCaches.Config.Emote.Enabled and resolvedCaches.Config.Emote.Id ~= "") then return end
 
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid", true)
     if not hum then return end
 
     local animator = hum:FindFirstChildOfClass("Animator")
@@ -1982,86 +3034,156 @@ local function loadEmote()
     end
     if not animator then return end
 
-    local animation = resolveEmoteAnimation(Config.Emote.Id)
+    local animation = resolveEmoteAnimation(resolvedCaches.Config.Emote.Id)
 
     local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
     if not (ok and track) then
-        warn("[BrutalPvP] couldn't load emote animation " .. tostring(Config.Emote.Id))
-        pcall(function() Library:Notify("Emote: couldn't load animation " .. tostring(Config.Emote.Id), 3) end)
+        pcall(function() resolvedCaches.Library:Notify("Emote: couldn't load animation " .. tostring(resolvedCaches.Config.Emote.Id), 3) end)
         return
     end
 
     pcall(function() track.Priority = Enum.AnimationPriority.Action4 end)
-    track.Looped = Config.Emote.Loop
+    track.Looped = resolvedCaches.Config.Emote.Loop
     local okPlay = pcall(function() track:Play(0.1) end)
     if not okPlay then
-        warn("[BrutalPvP] couldn't play emote animation " .. tostring(Config.Emote.Id))
-        pcall(function() Library:Notify("Emote: couldn't play animation " .. tostring(Config.Emote.Id), 3) end)
+        pcall(function() resolvedCaches.Library:Notify("Emote: couldn't play animation " .. tostring(resolvedCaches.Config.Emote.Id), 3) end)
         return
     end
-    pcall(function() track:AdjustSpeed(Config.Emote.Speed) end)
-    emoteTrack = track
-    pcall(function() Library:Notify("Emote loaded (" .. tostring(Config.Emote.Id) .. ")", 2) end)
+    pcall(function() track:AdjustSpeed(resolvedCaches.Config.Emote.Speed) end)
+    resolvedCaches.emoteTrack = track
+    pcall(function() resolvedCaches.Library:Notify("Emote loaded (" .. tostring(resolvedCaches.Config.Emote.Id) .. ")", 2) end)
 end
 
 local function updateEmote()
-    if not (Config.Emote.Enabled and Config.Emote.Id ~= "" and Config.Emote.Loop) then return end
-    if emoteTrack and not emoteTrack.IsPlaying then
-        pcall(function() emoteTrack:Play(0.1) end)
-        pcall(function() emoteTrack:AdjustSpeed(Config.Emote.Speed) end)
+    if not (resolvedCaches.Config.Emote.Enabled and resolvedCaches.Config.Emote.Id ~= "" and resolvedCaches.Config.Emote.Loop) then return end
+    if resolvedCaches.emoteTrack and not resolvedCaches.emoteTrack.IsPlaying then
+        pcall(function() resolvedCaches.emoteTrack:Play(0.1) end)
+        pcall(function() resolvedCaches.emoteTrack:AdjustSpeed(resolvedCaches.Config.Emote.Speed) end)
     end
 end
 
-local emoteCharAddedConn = LocalPlayer.CharacterAdded:Connect(function()
+resolvedCaches.emoteCharAddedConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
     task.wait(0.5)
     loadEmote()
 end)
 
-local KORBLOX_HEADLESS_IDS = { Head = "134082579", LeftLeg = "139607673", RightLeg = "139607718" }
-local selfCosmetics = { desc = nil, charKey = nil }
+resolvedCaches.selfCosmetics= { desc = nil, charKey = nil }
 
-local function applySelfCosmetics()
-    if not (Config.Visuals.HeadlessEnabled or Config.Visuals.KorbloxEnabled) then
-
-        if selfCosmetics.charKey and selfCosmetics.desc then
-            local char = LocalPlayer.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if hum and char == selfCosmetics.charKey then
-                pcall(function() hum:ApplyDescription(selfCosmetics.desc) end)
-            end
+function resolvedCaches.restoreSelfCosmetics()
+    local state = resolvedCaches.selfCosmetics
+    if not state.saved then return end
+    for part, data in pairs(state.saved) do
+        if part.Parent then
+            pcall(function()
+                if data.meshId then
+                    if part:IsA("MeshPart") then
+                        part.MeshId = data.meshId
+                    else
+                        local mesh = part:FindFirstChildOfClass("SpecialMesh")
+                        if mesh then
+                            mesh.MeshType = data.meshType
+                            mesh.MeshId = data.meshId
+                        end
+                    end
+                end
+                part.Transparency = data.transparency
+                if data.createdMesh then
+                    local mesh = part:FindFirstChildOfClass("SpecialMesh")
+                    if mesh then mesh:Destroy() end
+                end
+                for inst, alpha in pairs(data.decals) do
+                    if inst.Parent then inst.Transparency = alpha end
+                end
+            end)
         end
+    end
+    state.saved = nil
+    state.charKey = nil
+end
+
+-- Purely client-sided: edit the character parts directly instead of applying
+-- a HumanoidDescription, so the server can't quietly overwrite it.
+local function applySelfCosmetics()
+    local headless = resolvedCaches.Config.Visuals.HeadlessEnabled
+    local korblox = resolvedCaches.Config.Visuals.KorbloxEnabled
+    local char = resolvedCaches.LocalPlayer.Character
+
+    if not (headless or korblox) or not char then
+        resolvedCaches.restoreSelfCosmetics()
         return
     end
 
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
+    local state = resolvedCaches.selfCosmetics
+    if state.charKey ~= char then
+        resolvedCaches.restoreSelfCosmetics()
+        state.charKey = char
+        state.saved = {}
+    end
+    if not state.saved then state.saved = {} end
 
-    if selfCosmetics.charKey ~= char then
-        local ok, desc = pcall(function() return hum:GetAppliedDescription() end)
-        if not (ok and desc) then return end
-        if selfCosmetics.desc then pcall(function() selfCosmetics.desc:Destroy() end) end
-        selfCosmetics.desc = desc
-        selfCosmetics.charKey = char
+    local function remember(part)
+        if not part then return nil end
+        local data = state.saved[part]
+        if not data then
+            data = { transparency = part.Transparency, decals = {}, meshId = nil, meshType = nil, createdMesh = false }
+            state.saved[part] = data
+        end
+        return data
     end
 
-    local okClone, working = pcall(function() return selfCosmetics.desc:Clone() end)
-    if not (okClone and working) then return end
-
-    if Config.Visuals.HeadlessEnabled then working.Head = KORBLOX_HEADLESS_IDS.Head end
-    if Config.Visuals.KorbloxEnabled then
-        working.LeftLeg = KORBLOX_HEADLESS_IDS.LeftLeg
-        working.RightLeg = KORBLOX_HEADLESS_IDS.RightLeg
+    local function setMesh(part, meshId)
+        local data = remember(part)
+        if not data then return end
+        if part:IsA("MeshPart") then
+            if data.meshId == nil then data.meshId = part.MeshId end
+            pcall(function() part.MeshId = meshId end)
+        else
+            local mesh = part:FindFirstChildOfClass("SpecialMesh")
+            if not mesh then
+                mesh = Instance.new("SpecialMesh")
+                mesh.Parent = part
+                data.createdMesh = true
+            end
+            if data.meshId == nil then
+                data.meshId = mesh.MeshId
+                data.meshType = mesh.MeshType
+            end
+            pcall(function()
+                mesh.MeshType = Enum.MeshType.FileMesh
+                mesh.MeshId = meshId
+            end)
+        end
     end
 
-    for _ = 1, 3 do
-        pcall(function() hum:ApplyDescription(working) end)
+    local function hidePart(part)
+        local data = remember(part)
+        if not data then return end
+        pcall(function() part.Transparency = 1 end)
+        for _, inst in ipairs(part:GetDescendants()) do
+            if inst:IsA("Decal") or inst:IsA("Texture") then
+                if data.decals[inst] == nil then data.decals[inst] = inst.Transparency end
+                pcall(function() inst.Transparency = 1 end)
+            end
+        end
     end
-    pcall(function() working:Destroy() end)
+
+    if headless then
+        hidePart(char:FindFirstChild("Head", true))
+    end
+
+    if korblox then
+        local leftLeg = char:FindFirstChild("LeftLeg", true)
+        local rightLeg = char:FindFirstChild("RightLeg", true)
+        if leftLeg then hidePart(leftLeg) end
+        if rightLeg then hidePart(rightLeg) end
+        setMesh(leftLeg, "rbxassetid://139607673")
+        setMesh(rightLeg, "rbxassetid://139607718")
+    end
 end
 
-local selfCosmeticsCharConn = LocalPlayer.CharacterAdded:Connect(function()
-    selfCosmetics.charKey = nil
+resolvedCaches.selfCosmeticsCharConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
+    -- Restore the old character before it despawns, then wait for the new one.
+    resolvedCaches.restoreSelfCosmetics()
     task.wait(0.5)
     applySelfCosmetics()
 end)
@@ -2074,7 +3196,7 @@ local function destroyTrailSet(set)
     end
 end
 
-local trailState = { main = {}, feet = {} }
+resolvedCaches.trailState= { main = {}, feet = {} }
 
 local function updateTrails()
 
@@ -2110,145 +3232,202 @@ local function updateTrails()
         return { trail = trail, att0 = att0, att1 = att1, part = part }
     end
 
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
 
-    if not (Config.Visuals.TrailEnabled and hrp) then
-        if #trailState.main > 0 then destroyTrailSet(trailState.main); trailState.main = {} end
-    elseif #trailState.main == 0 or trailState.main[1].part ~= hrp then
-        destroyTrailSet(trailState.main)
-        trailState.main = { makeTrailOn(hrp, Vector3.new(0, 1.2, 0), Config.Visuals.TrailColor, Config.Visuals.TrailLifetime, Config.Visuals.TrailWidth) }
+    if not (resolvedCaches.Config.Visuals.TrailEnabled and hrp) then
+        if #resolvedCaches.trailState.main > 0 then destroyTrailSet(resolvedCaches.trailState.main); resolvedCaches.trailState.main = {} end
+    elseif #resolvedCaches.trailState.main == 0 or resolvedCaches.trailState.main[1].part ~= hrp then
+        destroyTrailSet(resolvedCaches.trailState.main)
+        resolvedCaches.trailState.main = { makeTrailOn(hrp, Vector3.new(0, 1.2, 0), resolvedCaches.Config.Visuals.TrailColor, resolvedCaches.Config.Visuals.TrailLifetime, resolvedCaches.Config.Visuals.TrailWidth) }
     else
-        trailState.main[1].trail.Color = ColorSequence.new(Config.Visuals.TrailColor)
-        trailState.main[1].trail.Lifetime = Config.Visuals.TrailLifetime
+        resolvedCaches.trailState.main[1].trail.Color = ColorSequence.new(resolvedCaches.Config.Visuals.TrailColor)
+        resolvedCaches.trailState.main[1].trail.Lifetime = resolvedCaches.Config.Visuals.TrailLifetime
     end
 
-    if not (Config.Visuals.FootTrailsEnabled and char) then
-        if #trailState.feet > 0 then destroyTrailSet(trailState.feet); trailState.feet = {} end
+    if not (resolvedCaches.Config.Visuals.FootTrailsEnabled and char) then
+        if #resolvedCaches.trailState.feet > 0 then destroyTrailSet(resolvedCaches.trailState.feet); resolvedCaches.trailState.feet = {} end
         return
     end
 
     local leftFoot = char:FindFirstChild("LeftFoot") or char:FindFirstChild("Left Leg")
     local rightFoot = char:FindFirstChild("RightFoot") or char:FindFirstChild("Right Leg")
     if not (leftFoot and rightFoot) then
-        if #trailState.feet > 0 then destroyTrailSet(trailState.feet); trailState.feet = {} end
+        if #resolvedCaches.trailState.feet > 0 then destroyTrailSet(resolvedCaches.trailState.feet); resolvedCaches.trailState.feet = {} end
         return
     end
 
-    if #trailState.feet == 0 or trailState.feet[1].part ~= leftFoot then
-        destroyTrailSet(trailState.feet)
-        trailState.feet = {
-            makeTrailOn(leftFoot, Vector3.new(0.3, -0.4, 0), Config.Visuals.FootTrailColor, Config.Visuals.FootTrailLifetime, Config.Visuals.FootTrailWidth * 0.4),
-            makeTrailOn(rightFoot, Vector3.new(0.3, -0.4, 0), Config.Visuals.FootTrailColor, Config.Visuals.FootTrailLifetime, Config.Visuals.FootTrailWidth * 0.4),
+    if #resolvedCaches.trailState.feet == 0 or resolvedCaches.trailState.feet[1].part ~= leftFoot then
+        destroyTrailSet(resolvedCaches.trailState.feet)
+        resolvedCaches.trailState.feet = {
+            makeTrailOn(leftFoot, Vector3.new(0.3, -0.4, 0), resolvedCaches.Config.Visuals.FootTrailColor, resolvedCaches.Config.Visuals.FootTrailLifetime, resolvedCaches.Config.Visuals.FootTrailWidth * 0.4),
+            makeTrailOn(rightFoot, Vector3.new(0.3, -0.4, 0), resolvedCaches.Config.Visuals.FootTrailColor, resolvedCaches.Config.Visuals.FootTrailLifetime, resolvedCaches.Config.Visuals.FootTrailWidth * 0.4),
         }
     else
-        for _, entry in ipairs(trailState.feet) do
-            entry.trail.Color = ColorSequence.new(Config.Visuals.FootTrailColor)
-            entry.trail.Lifetime = Config.Visuals.FootTrailLifetime
+        for _, entry in ipairs(resolvedCaches.trailState.feet) do
+            entry.trail.Color = ColorSequence.new(resolvedCaches.Config.Visuals.FootTrailColor)
+            entry.trail.Lifetime = resolvedCaches.Config.Visuals.FootTrailLifetime
         end
     end
 end
 
-local orbitTextState = { part = nil, labels = nil, angle = 0 }
+resolvedCaches.orbitTextState= { parts = nil, angle = 0, count = 0 }
 
 local function destroyOrbitText()
-    if orbitTextState.part then pcall(function() orbitTextState.part:Destroy() end) end
-    orbitTextState.part, orbitTextState.labels = nil, nil
+    if resolvedCaches.orbitTextState.parts then
+        for _, entry in ipairs(resolvedCaches.orbitTextState.parts) do
+            pcall(function() entry.part:Destroy() end)
+        end
+    end
+    resolvedCaches.orbitTextState.parts = nil
+    resolvedCaches.orbitTextState.count = 0
+end
+
+-- Real 3D text: each pixel of every letter is its own block, and each copy
+-- orbits at an even angle. Plastic + brightness scaling keeps it readable
+-- without the blown-out glow that Neon produced.
+local function buildOrbitText()
+    local FONT = {
+        t = { "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." },
+        n = { "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#" },
+        d = { "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####." },
+        ["."] = { ".....", ".....", ".....", ".....", ".....", ".##..", ".##.." },
+        l = { "#....", "#....", "#....", "#....", "#....", "#....", "#####" },
+        o = { ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###." },
+    }
+    local text = "tnd.lol"
+    local px, spacing = 0.12, 0.135
+    local totalCols = #text * 5 + (#text - 1)
+    local count = math.floor(math.clamp(resolvedCaches.Config.Visuals.OrbitTextCount or 1, 1, 8))
+    local parts = {}
+
+    for copy = 1, count do
+        local colBase = 0
+        for i = 1, #text do
+            local pat = FONT[text:sub(i, i)]
+            if pat then
+                for row = 1, 7 do
+                    local line = pat[row]
+                    for col = 1, 5 do
+                        if line:sub(col, col) == "#" then
+                            local p = Instance.new("Part")
+                            p.Name = "BrutalPvP_OrbitText"
+                            p.Size = Vector3.new(px, px, px)
+                            p.Material = Enum.Material.SmoothPlastic
+                            p.Reflectance = 0
+                            p.Anchored = true
+                            p.CanCollide = false
+                            p.CanQuery = false
+                            p.CanTouch = false
+                            p.CastShadow = false
+                            p.Massless = true
+                            p.Parent = resolvedCaches.chamsFolder
+                            table.insert(parts, {
+                                part = p,
+                                copy = copy,
+                                offset = Vector3.new(
+                                    (colBase + col - 1 - (totalCols - 1) / 2) * spacing,
+                                    (3 - (row - 1)) * spacing,
+                                    0
+                                ),
+                            })
+                        end
+                    end
+                end
+                colBase = colBase + 6
+            end
+        end
+    end
+
+    resolvedCaches.orbitTextState.parts = parts
+    resolvedCaches.orbitTextState.count = count
 end
 
 local function updateOrbitText()
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
+    local count = math.floor(math.clamp(resolvedCaches.Config.Visuals.OrbitTextCount or 1, 1, 8))
 
-    if not (Config.Visuals.OrbitTextEnabled and hrp) then
-        if orbitTextState.part then destroyOrbitText() end
+    if not (resolvedCaches.Config.Visuals.OrbitTextEnabled and hrp) then
+        if resolvedCaches.orbitTextState.parts then destroyOrbitText() end
         return
     end
 
-    if not orbitTextState.part then
+    if not resolvedCaches.orbitTextState.parts or resolvedCaches.orbitTextState.count ~= count then
+        destroyOrbitText()
+        buildOrbitText()
+    end
 
-        local part = Instance.new("Part")
-        part.Name = "BrutalPvP_OrbitText"
-        part.Size = Vector3.new(4, 1.4, 1.1)
-        part.Transparency = 0
-        part.Material = Enum.Material.Neon
-        part.Color = Color3.fromRGB(10, 10, 10)
-        part.Anchored = true
-        part.CanCollide = false
-        part.CanQuery = false
-        part.CanTouch = false
-        part.Massless = true
-        part.Parent = chamsFolder
+    local baseColor = resolvedCaches.Config.Visuals.OrbitTextColor or Color3.new(1, 1, 1)
+    local brightness = math.clamp(resolvedCaches.Config.Visuals.OrbitTextBrightness or 0.55, 0.05, 1)
+    local color = Color3.new(
+        math.clamp(baseColor.R * brightness, 0, 1),
+        math.clamp(baseColor.G * brightness, 0, 1),
+        math.clamp(baseColor.B * brightness, 0, 1)
+    )
+    for _, entry in ipairs(resolvedCaches.orbitTextState.parts) do
+        entry.part.Color = color
+    end
 
-        local labels = {}
-        for _, face in ipairs({ Enum.NormalId.Front, Enum.NormalId.Back }) do
-            local gui = Instance.new("SurfaceGui")
-            gui.Face = face
-            gui.CanvasSize = Vector2.new(400, 140)
-            gui.AlwaysOnTop = true
-            gui.Parent = part
-
-            local label = Instance.new("TextLabel")
-            label.BackgroundTransparency = 1
-            label.Size = UDim2.fromScale(1, 1)
-            label.Font = Enum.Font.GothamBlack
-            label.TextScaled = true
-            label.Text = "tnd.lol"
-            label.TextStrokeTransparency = 0
-            label.Parent = gui
-
-            table.insert(labels, label)
+    resolvedCaches.orbitTextState.angle = (resolvedCaches.orbitTextState.angle + resolvedCaches.Config.Visuals.OrbitTextSpeed / 60) % 360
+    local radius = resolvedCaches.Config.Visuals.OrbitTextRadius
+    for copy = 1, count do
+        local rad = math.rad((resolvedCaches.orbitTextState.angle + (copy - 1) * (360 / count)) % 360)
+        local offset = Vector3.new(math.cos(rad) * radius, resolvedCaches.Config.Visuals.OrbitTextHeight, math.sin(rad) * radius)
+        local position = hrp.Position + offset
+        -- Face the player so the block letters stay readable while orbiting.
+        local base = CFrame.new(position, hrp.Position)
+        for _, entry in ipairs(resolvedCaches.orbitTextState.parts) do
+            if entry.copy == copy then
+                entry.part.CFrame = base * CFrame.new(entry.offset)
+            end
         end
-
-        orbitTextState.part = part
-        orbitTextState.labels = labels
     end
-
-    for _, label in ipairs(orbitTextState.labels) do
-        label.TextColor3 = Config.Visuals.OrbitTextColor
-    end
-
-    orbitTextState.angle = (orbitTextState.angle + Config.Visuals.OrbitTextSpeed / 60) % 360
-    local rad = math.rad(orbitTextState.angle)
-    local radius = Config.Visuals.OrbitTextRadius
-    local offset = Vector3.new(math.cos(rad) * radius, Config.Visuals.OrbitTextHeight, math.sin(rad) * radius)
-    local position = hrp.Position + offset
-
-    orbitTextState.part.CFrame = CFrame.new(position, position + Vector3.new(offset.X, 0, offset.Z))
 end
 
 local function detachAura()
-    if activeAura.holder then
-        pcall(function() activeAura.holder:Destroy() end)
+    if resolvedCaches.activeAura.holder then
+        pcall(function() resolvedCaches.activeAura.holder:Destroy() end)
     end
-    activeAura.holder = nil
-    activeAura.root = nil
-    activeAura.offsets = nil
+    resolvedCaches.activeAura.holder = nil
+    resolvedCaches.activeAura.root = nil
+    resolvedCaches.activeAura.offsets = nil
+    resolvedCaches.activeAura.attachmentOffsets = nil
+    resolvedCaches.activeAura.emitterSizes = nil
+    resolvedCaches.activeAura.trailWidths = nil
+    resolvedCaches.activeAura.originalSizes = nil
+end
+
+function resolvedCaches.scaleNumberSequence(seq, scale)
+    local ok, keys = pcall(function() return seq.Keypoints end)
+    if not ok or not keys then return seq end
+    local scaled = {}
+    for _, key in ipairs(keys) do
+        table.insert(scaled, NumberSequenceKeypoint.new(
+            key.Time, key.Value * scale, (key.Envelope or 0) * scale
+        ))
+    end
+    return NumberSequence.new(scaled)
 end
 
 local function attachAura()
 
-    auraLoadGen = auraLoadGen + 1
-    local myGen = auraLoadGen
+    resolvedCaches.auraLoadGen = resolvedCaches.auraLoadGen + 1
+    local myGen = resolvedCaches.auraLoadGen
 
     detachAura()
-    if not (Config.Aura.Enabled and Config.Aura.CustomId ~= "") then return end
+    if not (resolvedCaches.Config.Aura.Enabled and resolvedCaches.Config.Aura.CustomId ~= "") then return end
 
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
 
-    local assetId = Config.Aura.CustomId
+    local assetId = resolvedCaches.Config.Aura.CustomId
     local template = resolvedCaches.aura[assetId]
     if template == nil then
         template = resolveAuraTemplate(assetId) or false
         resolvedCaches.aura[assetId] = template
         if not template then
-            warn("[BrutalPvP] couldn't load aura asset " .. tostring(assetId)
-                .. " — tried both InsertService:LoadAsset and game:GetObjects, neither worked on this executor. "
-                .. "Unlike textures there's no fallback that makes sense (a Model id can't be used directly as "
-                .. "a VFX effect), so if both of those are blocked here, auras genuinely can't run on this "
-                .. "executor — nothing below the engine level left to route around.")
         end
     end
     if not template then return end
@@ -2275,12 +3454,9 @@ local function attachAura()
             pcall(function() Options.AuraSubPart:SetValues(names) end)
         end
 
-        print(("[BrutalPvP] this aura pack bundles %d variants: %s — pick one from the Sub-Part dropdown"):format(
-            #names, table.concat(names, ", ")))
-
         local chosen = nil
         for _, c in ipairs(subChildren) do
-            if c.Name == Config.Aura.SubPart then chosen = c end
+            if c.Name == resolvedCaches.Config.Aura.SubPart then chosen = c end
         end
         chosen = chosen or subChildren[1]
         for _, c in ipairs(subChildren) do
@@ -2288,7 +3464,7 @@ local function attachAura()
         end
     end
 
-    clone.Parent = chamsFolder
+    clone.Parent = resolvedCaches.chamsFolder
 
     local root = clone:IsA("BasePart") and clone or clone:FindFirstChildWhichIsA("BasePart", true)
     if not root then
@@ -2313,10 +3489,22 @@ local function attachAura()
 
     local offsets = {}
     local originalSizes = {}
+    local attachmentOffsets = {}
+    local emitterSizes = {}
+    local trailWidths = {}
     for _, part in ipairs(parts) do
         originalSizes[part] = part.Size
         if part ~= root then
             offsets[part] = root.CFrame:ToObjectSpace(part.CFrame)
+        end
+    end
+    for _, inst in ipairs(clone:GetDescendants()) do
+        if inst:IsA("Attachment") then
+            attachmentOffsets[inst] = inst.Position
+        elseif inst:IsA("ParticleEmitter") then
+            emitterSizes[inst] = inst.Size
+        elseif inst:IsA("Trail") then
+            trailWidths[inst] = { inst.Width0, inst.Width1 }
         end
     end
 
@@ -2325,43 +3513,46 @@ local function attachAura()
         part.CFrame = root.CFrame * offset
     end
 
-    if myGen ~= auraLoadGen then
+    if myGen ~= resolvedCaches.auraLoadGen then
 
         pcall(function() clone:Destroy() end)
         return
     end
 
-    activeAura.holder = clone
-    activeAura.root = root
-    activeAura.offsets = offsets
-    activeAura.originalSizes = originalSizes
+    resolvedCaches.activeAura.holder = clone
+    resolvedCaches.activeAura.root = root
+    resolvedCaches.activeAura.offsets = offsets
+    resolvedCaches.activeAura.originalSizes = originalSizes
+    resolvedCaches.activeAura.attachmentOffsets = attachmentOffsets
+    resolvedCaches.activeAura.emitterSizes = emitterSizes
+    resolvedCaches.activeAura.trailWidths = trailWidths
 end
 
 local function updateAuraFollow()
-    local root = activeAura.root
+    local root = resolvedCaches.activeAura.root
     if not (root and root.Parent) then
 
-        if Config.Aura.Enabled and Config.Aura.CustomId ~= "" then
+        if resolvedCaches.Config.Aura.Enabled and resolvedCaches.Config.Aura.CustomId ~= "" then
             attachAura()
         end
         return
     end
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
 
+    local scale = resolvedCaches.Config.Aura.Scale
     root.CFrame = hrp.CFrame
     root.CanCollide = false
     root.CanTouch = false
     root.CanQuery = false
     root.Massless = true
-    if activeAura.originalSizes and activeAura.originalSizes[root] then
-        root.Size = activeAura.originalSizes[root] * Config.Aura.Scale
+    if resolvedCaches.activeAura.originalSizes and resolvedCaches.activeAura.originalSizes[root] then
+        root.Size = resolvedCaches.activeAura.originalSizes[root] * scale
     end
 
-    if activeAura.offsets then
-        local scale = Config.Aura.Scale
-        for part, offset in pairs(activeAura.offsets) do
+    if resolvedCaches.activeAura.offsets then
+        for part, offset in pairs(resolvedCaches.activeAura.offsets) do
             if part.Parent then
 
                 local scaledOffset = CFrame.new(offset.Position * scale) * (offset - offset.Position)
@@ -2370,43 +3561,109 @@ local function updateAuraFollow()
                 part.CanTouch = false
                 part.CanQuery = false
                 part.Massless = true
-                local origSize = activeAura.originalSizes and activeAura.originalSizes[part]
+                local origSize = resolvedCaches.activeAura.originalSizes and resolvedCaches.activeAura.originalSizes[part]
                 if origSize then part.Size = origSize * scale end
+            end
+        end
+
+    end
+
+    -- Attachments and particle/trail sizes don't follow BasePart.Size,
+    -- so scale them explicitly to keep the whole aura proportional.
+    if resolvedCaches.activeAura.attachmentOffsets then
+        for attachment, original in pairs(resolvedCaches.activeAura.attachmentOffsets) do
+            if attachment.Parent then attachment.Position = original * scale end
+        end
+    end
+    if resolvedCaches.activeAura.emitterSizes then
+        for emitter, original in pairs(resolvedCaches.activeAura.emitterSizes) do
+            if emitter.Parent then
+                pcall(function()
+                    emitter.Size = resolvedCaches.scaleNumberSequence(original, scale)
+                end)
+            end
+        end
+    end
+    if resolvedCaches.activeAura.trailWidths then
+        for trail, widths in pairs(resolvedCaches.activeAura.trailWidths) do
+            if trail.Parent then
+                pcall(function()
+                    trail.Width0 = widths[1] * scale
+                    trail.Width1 = widths[2] * scale
+                end)
             end
         end
     end
 end
 
-local auraCharConn = LocalPlayer.CharacterAdded:Connect(function()
+resolvedCaches.auraCharConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
     task.wait(0.5)
     attachAura()
 end)
 
-local _acSkipCounter = 0
+resolvedCaches._autoRotateDisabled= false
+local function restoreAutoRotate()
+    if not resolvedCaches._autoRotateDisabled then return end
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.AutoRotate = true end
+    resolvedCaches._autoRotateDisabled = false
+end
+
+-- Look At Target turns the character rig, not the camera. This keeps the view
+-- free (works without shift lock) and is shared by Aimbot and Silent Aim.
+function resolvedCaches.faceRig(targetPos)
+    local char = resolvedCaches.LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) then return end
+    if hum.AutoRotate then
+        hum.AutoRotate = false
+        resolvedCaches._autoRotateDisabled = true
+    end
+    resolvedCaches.rigLookWanted = true
+    local flatTarget = Vector3.new(targetPos.X, hrp.Position.Y, targetPos.Z)
+    if (flatTarget - hrp.Position).Magnitude > 0.1 then
+        hrp.CFrame = CFrame.new(hrp.Position, flatTarget)
+    end
+end
 
 local function updateAimbot()
 
-    if not (Config.Aimbot.Enabled and (aimHeld or Config.Aimbot.LookAtTarget)) then
-        aimStickyState.target = nil
+    if not (resolvedCaches.Config.Aimbot.Enabled and (resolvedCaches.aimHeld or resolvedCaches.Config.Aimbot.LookAtTarget)) then
+        resolvedCaches.aimStickyState.target = nil
+        resolvedCaches.setCombatTarget(resolvedCaches.aimbotTarget, nil, nil, nil)
         return
     end
 
-    local _, targetPos = pickOrKeepTarget(aimStickyState, Config.Aimbot.FOV, Config.Aimbot.TargetPart, Config.Aimbot.StickyAim, Config.Aimbot.VisibleCheck)
-    if not targetPos then return end
+    local targetPlr, targetPos, targetPart = pickOrKeepTarget(
+        resolvedCaches.aimStickyState, resolvedCaches.Config.Aimbot.FOV,
+        resolvedCaches.Config.Aimbot.TargetPart, resolvedCaches.Config.Aimbot.StickyAim,
+        resolvedCaches.Config.Aimbot.VisibleCheck, getAimCenter(),
+        resolvedCaches.Config.Aimbot.UseClosestPart
+    )
+    resolvedCaches.setCombatTarget(resolvedCaches.aimbotTarget, targetPlr, targetPos, targetPart)
+    if not targetPos then
+        return
+    end
 
-    local currentCFrame = Camera.CFrame
+    -- Look At Target always turns the rig, even while the aim key is held.
+    -- It never writes Camera.CFrame, so right click can't lock the view.
+    if resolvedCaches.Config.Aimbot.LookAtTarget then
+        resolvedCaches.faceRig(targetPos)
+        return
+    end
+
+    local currentCFrame = resolvedCaches.Camera.CFrame
     local toTarget = (targetPos - currentCFrame.Position).Unit
     local currentLook = currentCFrame.LookVector
 
     local angleDeg = math.deg(math.acos(math.clamp(currentLook:Dot(toTarget), -1, 1)))
-    if angleDeg < 2 then return end
-
-    _acSkipCounter = _acSkipCounter + 1
-    if _acSkipCounter % (math.random(3, 5)) == 0 then return end
+    if angleDeg < 0.5 then return end
 
     local desiredCFrame = CFrame.new(currentCFrame.Position, targetPos)
 
-    local MAX_DEG = 1.5
+    local MAX_DEG = 4
     local function cappedMove(lerp)
         local moved = currentCFrame:Lerp(desiredCFrame, lerp)
         local movedLook = moved.LookVector
@@ -2418,199 +3675,300 @@ local function updateAimbot()
         return moved
     end
 
-    if Config.Aimbot.Smoothness <= 0 then
+    if resolvedCaches.Config.Aimbot.Smoothness <= 0 then
 
-        Camera.CFrame = cappedMove(1)
+        resolvedCaches.Camera.CFrame = cappedMove(1)
     else
 
-        local lerpFactor = 1 - math.min(Config.Aimbot.Smoothness, 0.95)
-        Camera.CFrame = cappedMove(lerpFactor)
+        local lerpFactor = 1 - math.min(resolvedCaches.Config.Aimbot.Smoothness, 0.95)
+        resolvedCaches.Camera.CFrame = cappedMove(lerpFactor)
     end
 end
 
-local silentFovCircle = nil
-local targetTracer = nil
+resolvedCaches.silentFovCircle= nil
+resolvedCaches.targetTracer= nil
+resolvedCaches.targetTracerGlow= nil
+resolvedCaches.targetTracerDot= nil
 
 local function setupFovCircle()
-    fovCircle = Drawing.new("Circle")
-    fovCircle.Thickness = 1
-    fovCircle.NumSides = 48
-    fovCircle.Filled = false
-    fovCircle.Transparency = 0.5
-    fovCircle.Visible = false
+    resolvedCaches.fovCircle = Drawing.new("Circle")
+    resolvedCaches.fovCircle.Thickness = 1
+    resolvedCaches.fovCircle.NumSides = 48
+    resolvedCaches.fovCircle.Filled = false
+    resolvedCaches.fovCircle.Transparency = 0.5
+    resolvedCaches.fovCircle.Visible = false
 
-    silentFovCircle = Drawing.new("Circle")
-    silentFovCircle.Thickness = 1
-    silentFovCircle.NumSides = 48
-    silentFovCircle.Filled = false
-    silentFovCircle.Transparency = 0.5
-    silentFovCircle.Visible = false
+    resolvedCaches.silentFovCircle = Drawing.new("Circle")
+    resolvedCaches.silentFovCircle.Thickness = 1
+    resolvedCaches.silentFovCircle.NumSides = 48
+    resolvedCaches.silentFovCircle.Filled = false
+    resolvedCaches.silentFovCircle.Transparency = 0.5
+    resolvedCaches.silentFovCircle.Visible = false
 
-    targetTracer = Drawing.new("Line")
-    targetTracer.Thickness = 1
-    targetTracer.Visible = false
+    -- Dark thick line behind the bright line + endpoint dot makes the tracer
+    -- readable on bright maps without relying on a glow library.
+    resolvedCaches.targetTracerGlow = Drawing.new("Line")
+    resolvedCaches.targetTracerGlow.Thickness = 3
+    resolvedCaches.targetTracerGlow.Visible = false
+
+    resolvedCaches.targetTracer = Drawing.new("Line")
+    resolvedCaches.targetTracer.Thickness = 1
+    resolvedCaches.targetTracer.Visible = false
+
+    resolvedCaches.targetTracerDot = Drawing.new("Circle")
+    resolvedCaches.targetTracerDot.Radius = 3
+    resolvedCaches.targetTracerDot.NumSides = 20
+    resolvedCaches.targetTracerDot.Filled = true
+    resolvedCaches.targetTracerDot.Thickness = 1
+    resolvedCaches.targetTracerDot.Visible = false
 end
 
 local function updateFovCircle()
 
-    if not (fovCircle and Config.Aimbot.ShowFOVCircle and aimHeld) then
-        if fovCircle then fovCircle.Visible = false end
+    if not (resolvedCaches.fovCircle and resolvedCaches.Config.Aimbot.ShowFOVCircle and resolvedCaches.aimHeld) then
+        if resolvedCaches.fovCircle then resolvedCaches.fovCircle.Visible = false end
         return
     end
-    fovCircle.Radius = Config.Aimbot.FOV
-    fovCircle.Position = getAimCenter()
-    fovCircle.Color = Config.Aimbot.CircleColor
-    fovCircle.Visible = true
+    resolvedCaches.fovCircle.Radius = resolvedCaches.Config.Aimbot.FOV
+    -- Draw at the live cursor, never screen center, so the circle sits
+    -- exactly where cursor-based targeting looks for enemies.
+    resolvedCaches.fovCircle.Position = resolvedCaches.getMousePos()
+    resolvedCaches.fovCircle.Color = resolvedCaches.Config.Aimbot.CircleColor
+    resolvedCaches.fovCircle.Visible = true
 end
 
 local function updateSilentFovCircle()
-    if not (silentFovCircle and Config.SilentAim.ShowFOVCircle and fireHeld) then
-        if silentFovCircle then silentFovCircle.Visible = false end
+    if not (resolvedCaches.silentFovCircle and resolvedCaches.Config.SilentAim.ShowFOVCircle and resolvedCaches.fireHeld) then
+        if resolvedCaches.silentFovCircle then resolvedCaches.silentFovCircle.Visible = false end
         return
     end
-    silentFovCircle.Radius = Config.SilentAim.FOV
+    resolvedCaches.silentFovCircle.Radius = resolvedCaches.Config.SilentAim.FOV
 
-    silentFovCircle.Position = Vector2.new(LocalMouse.X, LocalMouse.Y)
-    silentFovCircle.Color = Config.SilentAim.CircleColor
-    silentFovCircle.Visible = true
+    resolvedCaches.silentFovCircle.Position = resolvedCaches.getMousePos()
+    resolvedCaches.silentFovCircle.Color = resolvedCaches.Config.SilentAim.CircleColor
+    resolvedCaches.silentFovCircle.Visible = true
 end
 
 local function updateTargetTracer()
-    if not (targetTracer and Config.SilentAim.TargetTracer and silentLockPos) then
-        if targetTracer then targetTracer.Visible = false end
+    local function hideTracer()
+        if resolvedCaches.targetTracer then resolvedCaches.targetTracer.Visible = false end
+        if resolvedCaches.targetTracerGlow then resolvedCaches.targetTracerGlow.Visible = false end
+        if resolvedCaches.targetTracerDot then resolvedCaches.targetTracerDot.Visible = false end
+    end
+
+    -- Master toggle lives under Target Info so an old saved Silent Aim config
+    -- can't silently keep the line off.
+    if not (resolvedCaches.targetTracer and resolvedCaches.Config.TargetInfo.ShowTracer) then
+        hideTracer()
         return
     end
-    local screenPos, visible = w2vp(silentLockPos)
-    if not visible then
-        targetTracer.Visible = false
+
+    -- Strictly follow the active combat FOV. No standalone radius is used
+    -- while Aimbot or Silent Aim is enabled, so the line matches the circle.
+    local _, targetPos = resolvedCaches.displayCombatTarget(true)
+
+    local combatEnabled = resolvedCaches.Config.SilentAim.Enabled
+        or resolvedCaches.Config.Aimbot.Enabled
+
+    if not targetPos and not combatEnabled then
+        local aim = resolvedCaches.Config.Aimbot
+        local _, legacyPos = getClosestTarget(
+            resolvedCaches.Config.TargetInfo.TracerRadius, aim.TargetPart, false,
+            resolvedCaches.getMousePos(),
+            aim.UseClosestPart or aim.TargetPart == "Closest"
+        )
+        targetPos = legacyPos
+    end
+
+    if not targetPos then
+        hideTracer()
         return
     end
-    targetTracer.From = Vector2.new(LocalMouse.X, LocalMouse.Y)
-    targetTracer.To = Vector2.new(screenPos.X, screenPos.Y)
-    targetTracer.Color = Config.SilentAim.TargetTracerColor
-    targetTracer.Visible = true
+
+    -- Draw to a clamped on-screen point. Targeting can lock someone off-screen
+    -- or behind the camera; hiding the line there is why it looked like the
+    -- tracer never appeared.
+    local vp = resolvedCaches.Camera.ViewportSize
+    local to = resolvedCaches.getMousePos()
+    local okProj, sp = pcall(function() return w2vp(targetPos) end)
+    if okProj and sp then
+        local x, y = sp.X, sp.Y
+        if sp.Z <= 0 then
+            local camCF = resolvedCaches.Camera.CFrame
+            local delta = targetPos - camCF.Position
+            x = vp.X / 2 + math.clamp(delta:Dot(camCF.RightVector) * 50, -vp.X / 2, vp.X / 2)
+            y = vp.Y / 2 - math.clamp(delta:Dot(camCF.UpVector) * 50, -vp.Y / 2, vp.Y / 2)
+        end
+        to = Vector2.new(math.clamp(x, 0, vp.X), math.clamp(y, 0, vp.Y))
+    end
+
+    local from = resolvedCaches.getMousePos()
+    local color = resolvedCaches.Config.TargetInfo.TracerColor or Color3.new(1, 0, 0)
+    local shadow = Color3.new(color.R * 0.18, color.G * 0.18, color.B * 0.18)
+
+    resolvedCaches.targetTracerGlow.From = from
+    resolvedCaches.targetTracerGlow.To = to
+    resolvedCaches.targetTracerGlow.Color = shadow
+    resolvedCaches.targetTracerGlow.Visible = true
+
+    resolvedCaches.targetTracer.From = from
+    resolvedCaches.targetTracer.To = to
+    resolvedCaches.targetTracer.Color = color
+    resolvedCaches.targetTracer.Thickness = 1
+    resolvedCaches.targetTracer.Visible = true
+
+    resolvedCaches.targetTracerDot.Position = to
+    resolvedCaches.targetTracerDot.Color = color
+    resolvedCaches.targetTracerDot.Visible = true
 end
 
-local crosshairLines = {}
-local crosshairLabel = nil
+resolvedCaches.crosshairLines= {}
+resolvedCaches.crosshairLabel= nil
 
 local function setupCrosshair()
     for _, key in ipairs({ "top", "bottom", "left", "right" }) do
         local l = Drawing.new("Line")
         l.Thickness = 1
         l.Visible = false
-        crosshairLines[key] = l
+        resolvedCaches.crosshairLines[key] = l
     end
-    crosshairLabel = Drawing.new("Text")
-    crosshairLabel.Text = "tnd.lol"
-    crosshairLabel.Size = 14
-    crosshairLabel.Center = true
-    crosshairLabel.Outline = true
-    crosshairLabel.Font = ESP_FONT
-    crosshairLabel.Visible = false
+    resolvedCaches.crosshairLabel = Drawing.new("Text")
+    resolvedCaches.crosshairLabel.Text = "tnd.lol"
+    resolvedCaches.crosshairLabel.Size = 14
+    resolvedCaches.crosshairLabel.Center = true
+    resolvedCaches.crosshairLabel.Outline = true
+    resolvedCaches.crosshairLabel.Font = resolvedCaches.ESP_FONT
+    resolvedCaches.crosshairLabel.Visible = false
 end
 
 local function getCrosshairPos()
-    if Config.Crosshair.LockOnTarget then
-        if Config.SilentAim.Enabled and fireHeld and silentLockPos then
-            local sp, vis = w2vp(silentLockPos)
-            if vis then return Vector2.new(sp.X, sp.Y) end
+    local mousePos = resolvedCaches.getMousePos()
+    local vp = resolvedCaches.Camera.ViewportSize
+    local viewCenter = Vector2.new(vp.X / 2, vp.Y / 2)
+    if resolvedCaches.Config.Crosshair.LockOnTarget then
+        -- Strictly use the active combat FOV / target part, including real locks.
+        local _, pos = resolvedCaches.displayCombatTarget(true)
+        local combatEnabled = resolvedCaches.Config.SilentAim.Enabled
+            or resolvedCaches.Config.Aimbot.Enabled
+        if not pos and not combatEnabled then
+            local _, legacyPos = getClosestTarget(
+                resolvedCaches.Config.Crosshair.LockRadius,
+                resolvedCaches.Config.Crosshair.LockTargetPart,
+                false, mousePos, false
+            )
+            pos = legacyPos
         end
-        if Config.Aimbot.Enabled and aimHeld and aimStickyState.target then
-            local tChar = aimStickyState.target.Character
-            local part = tChar and getPart(tChar, Config.Aimbot.TargetPart)
-            if part then
-                local sp, vis = w2vp(part.Position)
-                if vis then return Vector2.new(sp.X, sp.Y) end
-            end
-        end
-
-        local _, pos = getClosestTarget(150, Config.Aimbot.TargetPart, false)
         if pos then
             local sp, vis = w2vp(pos)
             if vis then return Vector2.new(sp.X, sp.Y) end
         end
     end
 
-    if Config.Crosshair.FollowMouse then
-        return getAimCenter()
-    end
+    if resolvedCaches.Config.Crosshair.FollowMouse then return mousePos end
 
-    local vp = Camera.ViewportSize
-    return Vector2.new(vp.X / 2, vp.Y / 2)
+    return viewCenter
 end
 
 local function updateCrosshair()
-    if not Config.Crosshair.Enabled then
-        for _, l in pairs(crosshairLines) do l.Visible = false end
-        if crosshairLabel then crosshairLabel.Visible = false end
+    if not resolvedCaches.Config.Crosshair.Enabled then
+        for _, l in pairs(resolvedCaches.crosshairLines) do l.Visible = false end
+        if resolvedCaches.crosshairLabel then resolvedCaches.crosshairLabel.Visible = false end
         return
     end
 
     local center = getCrosshairPos()
-    local gap, len = Config.Crosshair.Gap, Config.Crosshair.Length
-    local color, thickness = Config.Crosshair.Color, Config.Crosshair.Thickness
+    local gap, len = resolvedCaches.Config.Crosshair.Gap, resolvedCaches.Config.Crosshair.Length
+    local color, thickness = resolvedCaches.Config.Crosshair.Color, resolvedCaches.Config.Crosshair.Thickness
 
-    crosshairLines.top.From, crosshairLines.top.To =
-        Vector2.new(center.X, center.Y - gap - len), Vector2.new(center.X, center.Y - gap)
-    crosshairLines.bottom.From, crosshairLines.bottom.To =
-        Vector2.new(center.X, center.Y + gap), Vector2.new(center.X, center.Y + gap + len)
-    crosshairLines.left.From, crosshairLines.left.To =
-        Vector2.new(center.X - gap - len, center.Y), Vector2.new(center.X - gap, center.Y)
-    crosshairLines.right.From, crosshairLines.right.To =
-        Vector2.new(center.X + gap, center.Y), Vector2.new(center.X + gap + len, center.Y)
+    if resolvedCaches.Config.Crosshair.SpinEnabled then
+        resolvedCaches.Config.Crosshair.spinAngle = (resolvedCaches.Config.Crosshair.spinAngle + resolvedCaches.Config.Crosshair.SpinSpeed / 60) % 360
+    end
+    local function rotateOffset(ox, oy)
+        local a = math.rad(resolvedCaches.Config.Crosshair.spinAngle)
+        local c, s = math.cos(a), math.sin(a)
+        return center.X + ox * c - oy * s, center.Y + ox * s + oy * c
+    end
 
-    for _, l in pairs(crosshairLines) do
+    local function rv2(ox, oy) local x, y = rotateOffset(ox, oy) return Vector2.new(x, y) end
+
+    resolvedCaches.crosshairLines.top.From, resolvedCaches.crosshairLines.top.To =
+        rv2(0, -(gap + len)), rv2(0, -gap)
+    resolvedCaches.crosshairLines.bottom.From, resolvedCaches.crosshairLines.bottom.To =
+        rv2(0, gap), rv2(0, gap + len)
+    resolvedCaches.crosshairLines.left.From, resolvedCaches.crosshairLines.left.To =
+        rv2(-(gap + len), 0), rv2(-gap, 0)
+    resolvedCaches.crosshairLines.right.From, resolvedCaches.crosshairLines.right.To =
+        rv2(gap, 0), rv2(gap + len, 0)
+
+    for _, l in pairs(resolvedCaches.crosshairLines) do
         l.Color = color
         l.Thickness = thickness
         l.Visible = true
     end
 
-    if Config.Crosshair.ShowLabel then
-        crosshairLabel.Position = Vector2.new(center.X, center.Y + gap + len + 10)
-        crosshairLabel.Color = color
-        crosshairLabel.Visible = true
+    if resolvedCaches.Config.Crosshair.ShowLabel then
+        resolvedCaches.crosshairLabel.Position = Vector2.new(center.X, center.Y + gap + len + 10)
+        resolvedCaches.crosshairLabel.Color = color
+        resolvedCaches.crosshairLabel.Visible = true
     else
-        crosshairLabel.Visible = false
+        resolvedCaches.crosshairLabel.Visible = false
     end
 end
 
 local function updateSilentAim()
-    if not (Config.SilentAim.Enabled and fireHeld) then
-        silentLockPos, silentLockPart = nil, nil
+    if not resolvedCaches.Config.SilentAim.Enabled then
+        resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
+        resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, nil, nil, nil)
         return
     end
 
-    local mouseCenter = Vector2.new(LocalMouse.X, LocalMouse.Y)
-    local _, pos, part = pickOrKeepTarget(
-        silentStickyState, Config.SilentAim.FOV, Config.SilentAim.TargetPart,
-        Config.SilentAim.StickyAim, Config.SilentAim.VisibleCheck, mouseCenter
-    )
+    -- Always pick a target so silentLockPos is ready before the shot fires
+    local mouseCenter = resolvedCaches.getMousePos()
+    local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
+        or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
+    local targetPlr, pos, part
+    if useCP then
+        -- Closest-part mode: always pick the body part nearest the cursor, no sticky
+        targetPlr, pos, part = getClosestTarget(
+            resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+            resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, true
+        )
+        resolvedCaches.silentStickyState.target = targetPlr
+    else
+        targetPlr, pos, part = pickOrKeepTarget(
+            resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, useCP
+        )
+    end
 
     if pos then
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if hrp and (pos - hrp.Position).Magnitude > Config.SilentAim.Range then
-            pos, part = nil, nil
+        local char = resolvedCaches.LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
+        if hrp and (pos - hrp.Position).Magnitude > resolvedCaches.Config.SilentAim.Range then
+            pos, part, targetPlr = nil, nil, nil
         end
     end
-    silentLockPos, silentLockPart = pos, part
+    resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = pos, part
+    resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, targetPlr, pos, part)
 
-    if Config.SilentAim.LookAtTarget and silentLockPos then
-        Camera.CFrame = CFrame.new(Camera.CFrame.Position, silentLockPos)
+    -- Same rig rotation as Aimbot's Look At Target. No camera write, so
+    -- firing (including right click as the fire key) never locks the view.
+    if resolvedCaches.Config.SilentAim.LookAtTarget and resolvedCaches.silentLockPos then
+        resolvedCaches.faceRig(resolvedCaches.silentLockPos)
     end
 end
 
 local function silentAimFinalDirection(origin, realDir, realMagnitude)
-    if math.random() * 100 > Config.SilentAim.HitChance then
+    if math.random() * 100 > resolvedCaches.Config.SilentAim.HitChance then
         return nil
     end
 
-    local aimPoint = silentLockPos
-    if Config.SilentAim.Prediction > 0 and silentLockPart then
-        local ok, vel = pcall(function() return silentLockPart.AssemblyLinearVelocity end)
+    local magnitude = (type(realMagnitude) == "number" and realMagnitude > 0) and realMagnitude or 1
+    local aimPoint = resolvedCaches.silentLockPos
+    if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
+        local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
         if ok and vel then
-            aimPoint = aimPoint + vel * Config.SilentAim.Prediction
+            aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction
         end
     end
 
@@ -2618,327 +3976,702 @@ local function silentAimFinalDirection(origin, realDir, realMagnitude)
     if toTarget.Magnitude <= 0 then return nil end
     local idealDir = toTarget.Unit
 
-    local blend = math.clamp(Config.SilentAim.Smoothness / 100, 0, 1)
+    local blend = math.clamp(resolvedCaches.Config.SilentAim.Smoothness / 100, 0, 1)
     local finalDir = (blend > 0) and realDir:Lerp(idealDir, 1 - blend) or idealDir
-    return finalDir.Unit * realMagnitude
+    -- Never hand a zero-length direction to a raycast/gun remote.
+    if finalDir.Magnitude < 0.0001 then
+        finalDir = (realDir.Magnitude > 0.0001) and realDir or idealDir
+    end
+    return finalDir.Unit * magnitude
 end
 
 local function methodActive(name)
 
-    if Config.SilentAim.StealthMode then
+    if resolvedCaches.Config.SilentAim.StealthMode then
         return name == "MouseHit"
     end
-    local m = Config.SilentAim.Method
+    local m = resolvedCaches.Config.SilentAim.Method
     return m == "All" or m == name
 end
 
-local oldMouseIndex
-local mouseHookOk = (not Config.SilentAim.StealthMode) and pcall(function()
-    oldMouseIndex = hookmetamethod(LocalMouse, "__index", newcclosure(function(self, key)
-        if _adonisPassthrough then return oldMouseIndex(self, key) end
-        if Config.SilentAim.Enabled and fireHeld and silentLockPos and methodActive("MouseHit") and not checkcaller() then
-            if key == "Hit" then
-                if math.random() * 100 <= Config.SilentAim.HitChance then
-                    local aimPoint = silentLockPos
-                    if Config.SilentAim.Prediction > 0 and silentLockPart then
-                        local ok, vel = pcall(function() return silentLockPart.AssemblyLinearVelocity end)
-                        if ok and vel then aimPoint = aimPoint + vel * Config.SilentAim.Prediction end
+resolvedCaches.oldMouseIndex = nil
+resolvedCaches.mouseHookOk= (not resolvedCaches.Config.SilentAim.StealthMode) and pcall(function()
+    resolvedCaches.oldMouseIndex = hookmetamethod(resolvedCaches.LocalMouse, "__index", newcclosure(function(self, key)
+        if resolvedCaches._adonisPassthrough then return resolvedCaches.oldMouseIndex(self, key) end
+        if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos and methodActive("MouseHit") and not checkcaller() then
+            -- Never let an error in the override break Mouse.Hit reads.
+            local okAim, override = pcall(function()
+                if key == "Hit" then
+                    if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
+                        local aimPoint = resolvedCaches.silentLockPos
+                        if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
+                            local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
+                            if ok and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
+                        end
+                        -- Keep the original aim rotation. Some games (e.g. gun
+                        -- systems) derive bullet direction from Mouse.Hit.LookVector;
+                        -- an identity CFrame there silently breaks every shot.
+                        local look = resolvedCaches.Camera.CFrame.LookVector
+                        if resolvedCaches.oldMouseIndex then
+                            local okOrig, orig = pcall(function() return resolvedCaches.oldMouseIndex(self, "Hit") end)
+                            if okOrig and typeof(orig) == "CFrame" then look = orig.LookVector end
+                        end
+                        if look.Magnitude < 0.0001 then look = resolvedCaches.Camera.CFrame.LookVector end
+                        return CFrame.new(aimPoint, aimPoint + look)
                     end
-                    return CFrame.new(aimPoint)
+                elseif key == "Target" and resolvedCaches.silentLockPart then
+                    return resolvedCaches.silentLockPart
                 end
-            elseif key == "Target" and silentLockPart then
-                return silentLockPart
-            end
+                return nil
+            end)
+            if okAim and override ~= nil then return override end
         end
-        return oldMouseIndex(self, key)
+        return resolvedCaches.oldMouseIndex(self, key)
     end))
 end)
-if mouseHookOk and oldMouseIndex then
-    print("[BrutalPvP] Silent Aim: MouseHit method installed OK")
+if resolvedCaches.mouseHookOk and resolvedCaches.oldMouseIndex then
 else
-    warn("[BrutalPvP] Silent Aim: MouseHit method FAILED to install — this executor may not support hooking this instance")
 end
 
-local LEGACY_RAY_METHODS = {
+resolvedCaches.trusted= setmetatable({}, {__mode = "k"})
+resolvedCaches.Namecall = nil
+resolvedCaches.protected= {
+    FakeIndex = true,
+    GetChildren2 = true,
+    __z = true,
+}
+
+-- Wallbang helpers stored on an existing table instead of new top-level
+-- locals (Luau caps the main chunk at 200 locals).
+resolvedCaches.wallbang = resolvedCaches.wallbang or {}
+
+function resolvedCaches.wallbang.active()
+    local st = resolvedCaches._fakeLagState
+    return resolvedCaches.Config.FakeLag.DesyncWallbang
+        and resolvedCaches.Config.FakeLag.Enabled
+        and st and st.active
+        and st.mode == "Server Desync"
+end
+
+function resolvedCaches.wallbang.params()
+    local wallOn = resolvedCaches.Config.SilentAim.Wallbang or resolvedCaches.wallbang.active()
+    if not (wallOn and resolvedCaches.silentLockPart and resolvedCaches.silentLockPart.Parent) then
+        return nil
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = { resolvedCaches.silentLockPart }
+    return params
+end
+
+function resolvedCaches.wallbang.apply(results)
+    local part = results[2]
+    if part and typeof(part) == "Instance" and typeof(resolvedCaches.silentLockPart) == "Instance"
+        and resolvedCaches.silentLockPart.Parent then
+        local targetParent = resolvedCaches.silentLockPart.Parent
+        if part ~= resolvedCaches.silentLockPart and not part:IsDescendantOf(targetParent) then
+            results[2] = resolvedCaches.silentLockPart
+            if typeof(results[3]) == "Vector3" then
+                results[3] = resolvedCaches.silentLockPart.Position
+            end
+        end
+    end
+    return results
+end
+
+function resolvedCaches.wallbang.results(...)
+    local results = table.pack(pcall(resolvedCaches.Namecall, ...))
+    if not results[1] then
+        return unpack(results, 2, results.n)
+    end
+    resolvedCaches.wallbang.apply(results)
+    return unpack(results, 2, results.n)
+end
+
+do -- scope LEGACY_RAY_METHODS and tryMagicBulletRewrite as upvalues only
+resolvedCaches.LEGACY_RAY_METHODS= {
     FindPartOnRay = true,
     FindPartOnRayWithIgnoreList = true,
     FindPartOnRayWithWhitelist = true,
 }
 
 local function tryMagicBulletRewrite(args)
-    local okHit, hit = pcall(function() return LocalMouse.Hit end)
-    if not (okHit and hit) then return false end
-    local mouseHit = hit.Position
+    local aimPoint = resolvedCaches.silentLockPos
+    if not aimPoint then return false end
 
-    local aimPoint = silentLockPos
-    if Config.SilentAim.Prediction > 0 and silentLockPart then
-        local okVel, vel = pcall(function() return silentLockPart.AssemblyLinearVelocity end)
-        if okVel and vel then aimPoint = aimPoint + vel * Config.SilentAim.Prediction end
+    -- Never rewrite non-shooting remotes. Games send reload/equip/chat data
+    -- through FireServer too; touching those packets is what breaks gun input.
+    for i = 1, #args do
+        local v = args[i]
+        if type(v) == "string" and string.find(v:lower(), "reload") then return false end
+        if type(v) == "string" and string.find(v:lower(), "equip") then return false end
+        if type(v) == "string" and string.find(v:lower(), "unequip") then return false end
+        if type(v) == "string" and string.find(v:lower(), "inventory") then return false end
     end
 
-    local magicMode = Config.SilentAim.MagicBullet and aimPoint
-    local rewrote = false
-    for i, v in ipairs(args) do
-        if typeof(v) == "Vector3" then
-            local nearMouse = (v - mouseHit).Magnitude <= 4
-            local nearLock  = magicMode and (v - aimPoint).Magnitude <= 24
-            if nearMouse or nearLock then
-                args[i] = aimPoint
-                rewrote = true
+    -- Read the ORIGINAL Mouse.Hit, not our hooked value, otherwise the
+    -- comparison follows the aim point and rewrites unrelated positions.
+    local mouseHit = nil
+    if resolvedCaches.oldMouseIndex then
+        local okHit, hit = pcall(function() return resolvedCaches.oldMouseIndex(resolvedCaches.LocalMouse, "Hit") end)
+        if okHit and typeof(hit) == "CFrame" then mouseHit = hit.Position end
+    end
+
+    local camCF = resolvedCaches.Camera.CFrame
+    local crosshairParams = resolvedCaches.crosshairRayParams
+    if not crosshairParams then
+        crosshairParams = RaycastParams.new()
+        crosshairParams.FilterType = Enum.RaycastFilterType.Exclude
+        resolvedCaches.crosshairRayParams = crosshairParams
+    end
+    crosshairParams.FilterDescendantsInstances = resolvedCaches.LocalPlayer.Character and { resolvedCaches.LocalPlayer.Character } or {}
+    local rcResult = workspace:Raycast(camCF.Position, camCF.LookVector * 2000, crosshairParams)
+    local crosshairHit = rcResult and rcResult.Position or (camCF.Position + camCF.LookVector * 500)
+
+    if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
+        local okVel, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
+        if okVel and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
+    end
+
+    local function nearAim(v)
+        local p = (typeof(v) == "CFrame") and v.Position or v
+        if typeof(p) ~= "Vector3" then return false end
+        if mouseHit and (p - mouseHit).Magnitude <= 6 then return true end
+        return (p - crosshairHit).Magnitude <= 15
+    end
+
+    local changes = {}
+    local function rewrite(list, depth)
+        if depth > 2 then return end
+        for i, v in ipairs(list) do
+            local t = typeof(v)
+            if (t == "Vector3" or t == "CFrame") and nearAim(v) then
+                local replacement
+                if t == "CFrame" then
+                    local look = v.LookVector
+                    if look.Magnitude < 0.0001 then look = camCF.LookVector end
+                    replacement = CFrame.new(aimPoint, aimPoint + look)
+                else
+                    replacement = aimPoint
+                end
+                table.insert(changes, { list = list, index = i, original = v })
+                list[i] = replacement
+            elseif t == "table" then
+                rewrite(v, depth + 1)
             end
         end
     end
-    return rewrote
+
+    rewrite(args, 1)
+    -- Rewriting many values means this is not a simple bullet packet; pass the
+    -- original arguments through untouched instead of sending corrupt data.
+    if #changes == 0 or #changes > 2 then
+        for _, c in ipairs(changes) do c.list[c.index] = c.original end
+        return false
+    end
+    return true
 end
 
-local oldNamecall
-local namecallOk = (not Config.SilentAim.StealthMode) and pcall(function()
-    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+    local method = getnamecallmethod()
+    local caller = getcallingscript and getcallingscript()
 
-        if _adonisPassthrough then return oldNamecall(self, ...) end
+    -- Adonis detection probe: return nil and trust this caller for 15s
+    if resolvedCaches.protected[method] then
+        if caller then resolvedCaches.trusted[caller] = tick() end
+        return nil
+    end
 
-        if checkcaller() then
-            return oldNamecall(self, ...)
+    -- Trusted callers (Adonis itself after a probe) pass through transparently
+    if caller and resolvedCaches.trusted[caller] then
+        if tick() - resolvedCaches.trusted[caller] < 15 then
+            return resolvedCaches.Namecall(self, ...)
+        else
+            resolvedCaches.trusted[caller] = nil
         end
-        if typeof(self) ~= "Instance" then
-            return oldNamecall(self, ...)
-        end
+    end
 
-        local method = getnamecallmethod()
+    if typeof(self) ~= "Instance" then return resolvedCaches.Namecall(self, ...) end
 
-        if method == "TakeDamage" and self:IsA("Humanoid")
-            and (Config.ESP.HitSoundEnabled or Config.ESP.HitFXEnabled or Config.ESP.HitChamsEnabled
-                or Config.ESP.HitNotifyEnabled or Config.ESP.HitNumbersEnabled)
-            then
-            local amount = ...
-            if typeof(amount) == "number" and amount > 0
-                and (tick() - lastFireTime) <= Config.ESP.HitConfirmWindow then
-                local char = self.Parent
-                local plr = char and Players:GetPlayerFromCharacter(char)
-                if plr and plr ~= LocalPlayer and not sameTeam(plr) then
-                    local hitPart = getPart(char, Config.Aimbot.TargetPart)
-                    if Config.ESP.HitSoundEnabled then playHitSound() end
-                    if Config.ESP.HitFXEnabled and hitPart then spawnHitFX(hitPart.Position) end
-                    if Config.ESP.HitChamsEnabled then spawnHitChams(char) end
-                    if Config.ESP.HitNumbersEnabled and hitPart then
-                        local sp, vis = w2vp(hitPart.Position)
-                        if vis then spawnHitNumber(Vector2.new(sp.X, sp.Y), amount) end
-                    end
-                    if Config.ESP.HitNotifyEnabled then
+    -- Anti-kick (unconditional, before any other logic)
+    if method == "Kick" and self == resolvedCaches.LocalPlayer then return end
+
+    -- Block Adonis UUID remote
+    if resolvedCaches.Config.Bypass.AdonisBlock and resolvedCaches.adonisBlockedRemote and self == resolvedCaches.adonisBlockedRemote
+        and (method == "FireServer" or method == "InvokeServer") then
+        return
+    end
+
+    -- Hit confirm
+    if method == "TakeDamage" and self:IsA("Humanoid")
+        and (resolvedCaches.Config.ESP.HitSoundEnabled or resolvedCaches.Config.ESP.HitFXEnabled or resolvedCaches.Config.ESP.HitChamsEnabled
+            or resolvedCaches.Config.ESP.HitNotifyEnabled or resolvedCaches.Config.ESP.HitNumbersEnabled)
+        then
+        local amount = ...
+        if typeof(amount) == "number" and amount > 0
+            and (tick() - resolvedCaches.lastFireTime) <= resolvedCaches.Config.ESP.HitConfirmWindow then
+            local char = self.Parent
+            local plr = char and resolvedCaches.Players:GetPlayerFromCharacter(char)
+            if plr and plr ~= resolvedCaches.LocalPlayer and not sameTeam(plr) then
+                local hitPart = getPart(char, resolvedCaches.Config.Aimbot.TargetPart)
+                if resolvedCaches.Config.ESP.HitSoundEnabled then playHitSound() end
+                if resolvedCaches.Config.ESP.HitFXEnabled and hitPart then spawnHitFX(hitPart.Position) end
+                if resolvedCaches.Config.ESP.HitChamsEnabled then spawnHitChams(char) end
+                if resolvedCaches.Config.ESP.HitNumbersEnabled and hitPart then
+                    local sp, vis = w2vp(hitPart.Position)
+                    if vis then spawnHitNumber(Vector2.new(sp.X, sp.Y), amount) end
+                end
+                if resolvedCaches.Config.ESP.HitNotifyEnabled then
+                    local now = tick()
+                    if now - resolvedCaches._hitNotifyLastAt >= 0.3 then
+                        resolvedCaches._hitNotifyLastAt = now
                         local tool = char:FindFirstChildOfClass("Tool")
                         pcall(function()
-                            Library:Notify(plr.Name .. " has been hit by " .. (tool and tool.Name or "something"), 2)
+                            resolvedCaches.Library:Notify(plr.Name .. " has been hit by " .. (tool and tool.Name or "something"), 2)
                         end)
                     end
                 end
             end
         end
+    end
 
-        if Config.SilentAim.Enabled and fireHeld and silentLockPos then
+    -- Silent aim. Any error here must never swallow the original call: a
+    -- thrown hook is the classic "gun stops firing after locking on" bug.
+    if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+        -- Nested closures can't read the hook's varargs, so pack them once.
+        local packedArgs = table.pack(...)
+        local ok, handled, result = pcall(function()
+            local args = packedArgs
             if self == workspace then
                 if method == "Raycast" and methodActive("Raycast") then
-                    local args = { ... }
                     local origin, direction = args[1], args[2]
                     if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-
-                        local camPos = Camera.CFrame.Position
-                        local originOk = (origin - camPos).Magnitude <= 20
+                        local camPos = resolvedCaches.Camera.CFrame.Position
+                        local originOk = (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
                         if originOk then
                             local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
                             if newDir then
                                 args[2] = newDir
-                                return oldNamecall(self, unpack(args))
+                                local wp = resolvedCaches.wallbang.params()
+                                if wp then args[3] = wp end
+                                return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
                             end
                         end
                     end
-                elseif LEGACY_RAY_METHODS[method] and methodActive("FindPartOnRay") then
-                    local args = { ... }
+                elseif resolvedCaches.LEGACY_RAY_METHODS[method] and methodActive("FindPartOnRay") then
                     local ray = args[1]
                     if typeof(ray) == "Ray" then
-                        local camPos = Camera.CFrame.Position
-                        local originOk = (ray.Origin - camPos).Magnitude <= 20
+                        local camPos = resolvedCaches.Camera.CFrame.Position
+                        local originOk = (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
                         if originOk then
                             local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
                             if newDir then
                                 args[1] = Ray.new(ray.Origin, newDir)
-                                return oldNamecall(self, unpack(args))
+                                if resolvedCaches.Config.SilentAim.Wallbang or resolvedCaches.wallbang.active() then
+                                    return true, resolvedCaches.wallbang.results(self, unpack(args, 1, args.n))
+                                end
+                                return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
                             end
                         end
                     end
                 end
-            elseif method == "FireServer" then
-                local doRemoteArgs = Config.SilentAim.Method == "RemoteArgs"
-                local doMagicBullet = Config.SilentAim.MagicBullet and Config.SilentAim.Enabled and fireHeld and silentLockPos
-                if doRemoteArgs or doMagicBullet then
-                    if math.random() * 100 <= Config.SilentAim.HitChance then
-                        local args = { ... }
-                        if tryMagicBulletRewrite(args) then
-                            return oldNamecall(self, unpack(args))
-                        end
+            elseif method == "FireServer" and methodActive("RemoteArgs") then
+                if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
+                    if tryMagicBulletRewrite(args) then
+                        return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
                     end
                 end
             end
-        end
+            return false, nil
+        end)
+        if ok and handled then return result end
+    end
 
-        return oldNamecall(self, ...)
-    end))
-end)
-if namecallOk and oldNamecall then
-    print("[BrutalPvP] Silent Aim: Raycast/FindPartOnRay/RemoteArgs methods + TakeDamage hit-confirm installed OK")
-else
-    warn("[BrutalPvP] Silent Aim: Raycast/FindPartOnRay/RemoteArgs methods + TakeDamage hit-confirm FAILED to install — this executor may not support hooking game.__namecall")
+    return resolvedCaches.Namecall(self, ...)
+end))
+end -- close do block (LEGACY_RAY_METHODS / tryMagicBulletRewrite upvalue scope)
+
+-- UUID remote blocker: hooks FireServer on any UUID-named RemoteEvent (Adonis/anti-cheat pattern)
+resolvedCaches.uuidBlockedRemotes= {}
+local function isUUID(name)
+    if typeof(name) ~= "string" then return false end
+    return string.match(name, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
+local function blockUUIDRemote(remote)
+    if resolvedCaches.uuidBlockedRemotes[remote] then return end
+    resolvedCaches.uuidBlockedRemotes[remote] = true
+    if not hookfunction then return end
+    local oldFS
+    pcall(function()
+        oldFS = hookfunction(remote.FireServer, newcclosure(function(self, ...)
+            if self == remote and resolvedCaches.Config.Bypass.AdonisBlock then return end
+            return oldFS(self, ...)
+        end))
+    end)
+    -- Also set adonisBlockedRemote for namecall-level block (first UUID remote found)
+    if not resolvedCaches.adonisBlockedRemote then resolvedCaches.adonisBlockedRemote = remote end
+end
+local function scanUUIDRemotes()
+    local RS = game:GetService("ReplicatedStorage")
+    for _, child in ipairs(RS:GetChildren()) do
+        if child:IsA("RemoteEvent") and isUUID(child.Name) then
+            blockUUIDRemote(child)
+        end
+    end
+end
+scanUUIDRemotes()
+game:GetService("ReplicatedStorage").ChildAdded:Connect(function(child)
+    if child:IsA("RemoteEvent") and isUUID(child.Name) then
+        blockUUIDRemote(child)
+    end
+end)
+task.spawn(function()
+    while true do
+        scanUUIDRemotes()
+        task.wait(1)
+    end
+end)
 
 task.defer(function()
     local RS = game:GetService("ReplicatedStorage")
     local adonisRE = RS:FindFirstChild("d03682d6-7f03-4979-ab13-597331a85d9d")
     if not adonisRE then
-
         adonisRE = RS:WaitForChild("d03682d6-7f03-4979-ab13-597331a85d9d", 10)
     end
     if not adonisRE then
-        warn("[BrutalPvP] Adonis passthrough: GUID RemoteEvent not found — skipping wrap")
         return
     end
+    resolvedCaches.adonisBlockedRemote = adonisRE
     local ok, conns = pcall(getconnections, adonisRE.OnClientEvent)
     if not ok or not conns or not conns[1] then
-        warn("[BrutalPvP] Adonis passthrough: could not get connections — skipping wrap")
         return
     end
     local origFn = conns[1].Function
     conns[1]:Disconnect()
     adonisRE.OnClientEvent:Connect(function(...)
-        _adonisPassthrough = true
+        resolvedCaches._adonisPassthrough = true
         pcall(origFn, ...)
-        _adonisPassthrough = false
+        resolvedCaches._adonisPassthrough = false
     end)
-    print("[BrutalPvP] Adonis passthrough: OnClientEvent wrapped OK")
 end)
 
-if Config.SilentAim.StealthMode then
+if resolvedCaches.Config.SilentAim.StealthMode then
     local origRC
     local rcOk = pcall(function()
         origRC = hookfunction(workspace.Raycast, function(self, origin, direction, params)
-            if Config.SilentAim.Enabled and fireHeld and silentLockPos then
-                if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                    local camPos = Camera.CFrame.Position
-                    if (origin - camPos).Magnitude <= 20 then
-                        local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
-                        if newDir then direction = newDir end
+            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+                pcall(function()
+                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                        local camPos = resolvedCaches.Camera.CFrame.Position
+                        if (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                            local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
+                            if newDir then direction = newDir end
+                        end
                     end
-                end
+                end)
             end
-            return origRC(self, origin, direction, params)
+            local wp = resolvedCaches.wallbang.params()
+            return origRC(self, origin, direction, wp or params)
         end)
     end)
     if rcOk then
-        print("[BrutalPvP] StealthMode: hookfunction Raycast OK")
     else
-        warn("[BrutalPvP] StealthMode: hookfunction Raycast failed — executor may not support C-func hooking")
     end
 
     local origFPOR
     pcall(function()
         origFPOR = hookfunction(workspace.FindPartOnRay, function(self, ray, ...)
-            if Config.SilentAim.Enabled and fireHeld and silentLockPos then
-                if typeof(ray) == "Ray" then
-                    local camPos = Camera.CFrame.Position
-                    if (ray.Origin - camPos).Magnitude <= 20 then
-                        local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
-                        if newDir then ray = Ray.new(ray.Origin, newDir) end
+            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+                pcall(function()
+                    if typeof(ray) == "Ray" then
+                        local camPos = resolvedCaches.Camera.CFrame.Position
+                        if (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                            local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
+                            if newDir then ray = Ray.new(ray.Origin, newDir) end
+                        end
                     end
-                end
+                end)
+            end
+            if resolvedCaches.Config.SilentAim.Wallbang then
+                local results = table.pack(pcall(origFPOR, self, ray, ...))
+                if results[1] then resolvedCaches.wallbang.apply(results) end
+                return unpack(results, 2, results.n)
             end
             return origFPOR(self, ray, ...)
         end)
     end)
 end
 
+resolvedCaches.rawgetHookOld= nil
+local function armDetectBypass()
+    if resolvedCaches.rawgetHookOld then return end
+    local gameMt, mouseMt
+    pcall(function()
+        gameMt  = getrawmetatable(game)
+        mouseMt = resolvedCaches.oldMouseIndex and getrawmetatable(resolvedCaches.LocalMouse) or nil
+    end)
+    if not gameMt then return end
+    pcall(function()
+        resolvedCaches.rawgetHookOld = hookfunction(rawget, newcclosure(function(tbl, key)
+            if resolvedCaches.Config.Bypass.NamecallDetect and tbl == gameMt and key == "__namecall" then
+                return resolvedCaches.Namecall
+            end
+            if resolvedCaches.Config.Bypass.IndexDetect and mouseMt and tbl == mouseMt and key == "__index" then
+                return resolvedCaches.oldMouseIndex
+            end
+            return resolvedCaches.rawgetHookOld(tbl, key)
+        end))
+    end)
+end
+
 local function updateHeldKeys()
     local aimOpt, fireOpt, hitConfirmOpt = Options.AimbotKey, Options.SilentKey, Options.HitConfirmKey
 
-    local gpAim  = UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
-    local gpFire = UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonL2)
+    local gpAim  = resolvedCaches.UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
+    local gpFire = resolvedCaches.UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonL2)
 
-    local newAimHeld = isMobile or gpAim or (aimOpt and aimOpt:GetState() or false)
-    if newAimHeld ~= aimHeld then
-        aimHeld = newAimHeld
-        if not aimHeld then aimStickyState.target = nil end
+    local newAimHeld = (resolvedCaches.Config.Aimbot.Enabled and resolvedCaches.Config.Aimbot.AlwaysOn) or resolvedCaches.isMobile or gpAim or (aimOpt and aimOpt:GetState() or false)
+    if newAimHeld ~= resolvedCaches.aimHeld then
+        resolvedCaches.aimHeld = newAimHeld
+        if not resolvedCaches.aimHeld then resolvedCaches.aimStickyState.target = nil end
     end
 
-    local newFireHeld = isMobile or gpFire or (fireOpt and fireOpt:GetState() or false)
-    if newFireHeld ~= fireHeld then
-        fireHeld = newFireHeld
-        if not fireHeld then
-            silentStickyState.target = nil
+    local newFireHeld = (resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.Config.SilentAim.AlwaysOn) or resolvedCaches.isMobile or gpFire or (fireOpt and fireOpt:GetState() or false)
+    if newFireHeld ~= resolvedCaches.fireHeld then
+        resolvedCaches.fireHeld = newFireHeld
+        if not resolvedCaches.fireHeld then
+            resolvedCaches.silentStickyState.target = nil
         end
     end
 
-    if fireHeld or (hitConfirmOpt and hitConfirmOpt:GetState()) then
+    if resolvedCaches.fireHeld or (hitConfirmOpt and hitConfirmOpt:GetState()) then
         registerShotAttempt()
     end
 end
 
+resolvedCaches.autoLoadSource       = nil
+resolvedCaches.autoLoadConn         = nil
+resolvedCaches.autoLoadRearm        = nil
+resolvedCaches.autoLoadLastPlaceId  = game.PlaceId
+resolvedCaches.autoReloading        = false
+
+-- queue_on_teleport alone is unreliable on game switches. Re-arm it on every
+-- OnTeleport event so the executor still has the source at the last moment.
+function resolvedCaches.installAutoReload()
+    if resolvedCaches.autoLoadConn then return end
+    local function rearm()
+        if not (resolvedCaches.Config.Settings.AutoLoadEnabled
+            and resolvedCaches.Config.Settings.AutoLoadInstant
+            and queue_on_teleport and resolvedCaches.autoLoadSource) then return end
+        pcall(queue_on_teleport, resolvedCaches.autoLoadSource)
+    end
+    resolvedCaches.autoLoadRearm = rearm
+    pcall(function()
+        resolvedCaches.autoLoadConn = resolvedCaches.LocalPlayer.OnTeleport:Connect(function(state)
+            if state ~= Enum.TeleportState.Failed then rearm() end
+        end)
+    end)
+end
+
+-- If the script survives a place change, reload it immediately instead of
+-- waiting for the next manual inject. The guard prevents double reloads when
+-- OnTeleport and the PlaceId watcher both fire.
+function resolvedCaches.checkAutoLoadGameChange()
+    if not (resolvedCaches.Config.Settings.AutoLoadEnabled
+        and resolvedCaches.Config.Settings.AutoLoadInstant
+        and resolvedCaches.autoLoadSource) then return end
+
+    local pid = game.PlaceId
+    if resolvedCaches.autoLoadLastPlaceId == nil then
+        resolvedCaches.autoLoadLastPlaceId = pid
+        return
+    end
+    if pid == resolvedCaches.autoLoadLastPlaceId then return end
+
+    resolvedCaches.autoLoadLastPlaceId = pid
+    if resolvedCaches.autoReloading then return end
+    resolvedCaches.autoReloading = true
+
+    local source = resolvedCaches.autoLoadSource
+
+    task.spawn(function()
+        task.wait(0.35)
+        pcall(function() if getgenv().BrutalPvP_Unload then getgenv().BrutalPvP_Unload() end end)
+        task.wait(0.1)
+        local ok, err = pcall(function() loadstring(source)() end)
+        if not ok then
+            pcall(function()
+                resolvedCaches.Library:Notify("Auto Load: instant reload failed: " .. tostring(err), 5)
+            end)
+        end
+        resolvedCaches.autoReloading = false
+    end)
+end
+
 local function armTeleportReinject()
-    if not Config.Settings.AutoLoadEnabled then return end
+    if not resolvedCaches.Config.Settings.AutoLoadEnabled then return end
 
     if not queue_on_teleport then
-        warn("[BrutalPvP] Auto Load: this executor doesn't expose queue_on_teleport.")
-        pcall(function() Library:Notify("Auto Load: your executor doesn't support queue_on_teleport", 4) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: your executor doesn't support queue_on_teleport", 4) end)
         return
     end
 
-    local path = Config.Settings.AutoLoadPath
+    local path = resolvedCaches.Config.Settings.AutoLoadPath
     if not (path and path ~= "") then
-        pcall(function() Library:Notify("Auto Load: set a script file path first", 3) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: set a script file path first", 3) end)
         return
     end
 
     if not (isfile and readfile) then
-        warn("[BrutalPvP] Auto Load: this executor doesn't expose isfile/readfile.")
-        pcall(function() Library:Notify("Auto Load: your executor doesn't support isfile/readfile", 4) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: your executor doesn't support isfile/readfile", 4) end)
         return
     end
 
     if not isfile(path) then
-        warn("[BrutalPvP] Auto Load: no file at \"" .. tostring(path) .. "\"")
-        pcall(function() Library:Notify("Auto Load: no file found at \"" .. tostring(path) .. "\" (path is relative to your executor's workspace, not a Windows path)", 5) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: no file found at \"" .. tostring(path) .. "\" (path is relative to your executor's workspace, not a Windows path)", 5) end)
         return
     end
 
     local ok, source = pcall(readfile, path)
     if not (ok and source and source ~= "") then
-        warn("[BrutalPvP] Auto Load: couldn't read \"" .. tostring(path) .. "\"")
-        pcall(function() Library:Notify("Auto Load: couldn't read the file at \"" .. tostring(path) .. "\"", 4) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: couldn't read the file at \"" .. tostring(path) .. "\"", 4) end)
         return
     end
+
+    -- Keep the source cached so an in-place place change can reload instantly.
+    resolvedCaches.autoLoadSource = source
+    resolvedCaches.autoLoadLastPlaceId = game.PlaceId
+    resolvedCaches.installAutoReload()
 
     local okQueue = pcall(queue_on_teleport, source)
     if not okQueue then
-        warn("[BrutalPvP] Auto Load: queue_on_teleport threw for \"" .. tostring(path) .. "\"")
-        pcall(function() Library:Notify("Auto Load: queue_on_teleport failed", 4) end)
+        pcall(function() resolvedCaches.Library:Notify("Auto Load: queue_on_teleport failed; instant game-change mode still active", 4) end)
         return
     end
 
-    pcall(function() Library:Notify("Auto Load armed (" .. tostring(path) .. ")", 2) end)
+    pcall(function() resolvedCaches.Library:Notify("Auto Load armed (" .. tostring(path) .. ") | instant game change on", 2) end)
 end
 
-local TELEPORT_SNAPSHOT_NAME = "_TeleportSnapshot"
-local lastTeleportSnapshotAt = 0
-
 local function teleportSnapshotPath()
-    return SaveManager.Folder .. "/settings/" .. TELEPORT_SNAPSHOT_NAME .. ".json"
+    return resolvedCaches.SaveManager.Folder .. "/settings/_TeleportSnapshot.json"
 end
 
 local function updateTeleportSnapshot()
-    if not (Config.Settings.AutoLoadEnabled and queue_on_teleport) then return end
+    if not (resolvedCaches.Config.Settings.AutoLoadEnabled and queue_on_teleport) then return end
     local now = tick()
-    if now - lastTeleportSnapshotAt < 3 then return end
-    lastTeleportSnapshotAt = now
-    pcall(function() SaveManager:Save(TELEPORT_SNAPSHOT_NAME) end)
+    if now - (resolvedCaches.lastTeleportSnapshotAt or 0) < 3 then return end
+    resolvedCaches.lastTeleportSnapshotAt = now
+    pcall(function() resolvedCaches.SaveManager:Save("_TeleportSnapshot") end)
 end
 
-local Window = Library:CreateWindow({
+-- ============================================================
+-- Game Detection
+-- ============================================================
+local function applyGameProfile(profile)
+    resolvedCaches.detectedGame       = profile.name
+    resolvedCaches.detectedGameSource = profile.source or "profile"
+    resolvedCaches.rayCastOriginTol   = profile.rayCastOriginTol or 20
+    print("[tnd.lol] Game detected: " .. tostring(profile.name)
+        .. " | PlaceId: " .. tostring(game.PlaceId)
+        .. " | GameId: " .. tostring(game.GameId)
+        .. " | source: " .. tostring(resolvedCaches.detectedGameSource))
+    pcall(function() resolvedCaches.Library:Notify("tnd | Detected: " .. profile.name, 5) end)
+    pcall(function()
+        local label = resolvedCaches.detectedGameLabel
+        if label then label:SetText("Game: " .. profile.name) end
+    end)
+    if profile.name == "Framebreak" then
+        task.spawn(function()
+            local ok, aim = pcall(function()
+                return require(resolvedCaches.LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Controllers"):WaitForChild("Aim"))
+            end)
+            if ok and aim then resolvedCaches.framebreakAim = aim end
+        end)
+    end
+end
+
+task.spawn(function()
+    -- Retry a few times: some games create their module folders after the
+    -- first load, so a single 2 second check used to miss them.
+    for attempt = 1, 5 do
+        task.wait(attempt == 1 and 2 or 1.5)
+
+        local pid = game.PlaceId
+        local gid = game.GameId
+        local GAME_PROFILES = {
+            {
+                name             = "Framebreak",
+                placeIds         = {},
+                gameIds          = {},
+                rayCastOriginTol = 50,
+                detect = function()
+                    local rs = game:GetService("ReplicatedStorage")
+                    local shared = rs:FindFirstChild("Shared", true)
+                    if shared then
+                        for _, child in ipairs(shared:GetDescendants()) do
+                            if child:IsA("ModuleScript") and #child.Name >= 20 and child.Name:match("^[0-9a-f]+$") then
+                                return true
+                            end
+                        end
+                    end
+                    local ps = resolvedCaches.LocalPlayer and resolvedCaches.LocalPlayer:FindFirstChild("PlayerScripts")
+                    local controllers = ps and ps:FindFirstChild("Controllers")
+                    return controllers ~= nil and controllers:FindFirstChild("Aim") ~= nil
+                end,
+            },
+            {
+                name             = "Jailbreak",
+                placeIds         = { 606849621 },
+                gameIds          = {},
+                rayCastOriginTol = 50,
+                detect = function() return game.PlaceId == 606849621 end,
+            },
+        }
+
+        -- Exact IDs first, then folder/module signatures.
+        for _, profile in ipairs(GAME_PROFILES) do
+            for _, id in ipairs(profile.placeIds or {}) do
+                if id == pid then
+                    profile.source = "PlaceId"
+                    applyGameProfile(profile)
+                    return
+                end
+            end
+            for _, id in ipairs(profile.gameIds or {}) do
+                if id == gid then
+                    profile.source = "GameId"
+                    applyGameProfile(profile)
+                    return
+                end
+            end
+        end
+        for _, profile in ipairs(GAME_PROFILES) do
+            if profile.detect then
+                local ok, result = pcall(profile.detect)
+                if ok and result then
+                    profile.source = "signature"
+                    applyGameProfile(profile)
+                    return
+                end
+            end
+        end
+
+        -- Final fallback: use the real marketplace name instead of "Unknown".
+        if attempt == 5 and resolvedCaches.detectedGame == "Unknown" then
+            local name = "Place " .. tostring(pid)
+            local okProduct, product = pcall(function()
+                return game:GetService("MarketplaceService"):GetProductInfo(pid)
+            end)
+            if okProduct and product and type(product.Name) == "string" and product.Name ~= "" then
+                name = product.Name
+            end
+            applyGameProfile({ name = name, rayCastOriginTol = 20, source = "Marketplace" })
+            return
+        end
+    end
+end)
+
+resolvedCaches.Window= resolvedCaches.Library:CreateWindow({
     Title = "TND Client",
     Center = true,
     AutoShow = true,
@@ -2946,897 +4679,1330 @@ local Window = Library:CreateWindow({
     MenuFadeTime = 0.2,
 })
 
-if isMobile then
+if resolvedCaches.isMobile then
     task.defer(function()
-        local libGui = rawget(Library, "GUI") or rawget(Library, "Gui")
-        if libGui then
-            for _, child in ipairs(libGui:GetChildren()) do
-                if child:IsA("Frame") then
-                    local existing = child:FindFirstChildOfClass("UIScale")
-                    local s = existing or Instance.new("UIScale")
-                    s.Scale = 0.62
-                    if not existing then s.Parent = child end
-                    break
+        -- Scale the real Linoria window (Window.Holder is the Outer frame).
+        -- The old code looked for Library.GUI, which Linoria never exposes,
+        -- so the scale was never actually applied.
+        local holder = resolvedCaches.Window and resolvedCaches.Window.Holder
+        if holder then
+            local function applyMobileScale()
+                local vp = workspace.CurrentCamera.ViewportSize
+                local scale = math.min((vp.X - 8) / 550, (vp.Y - 110) / 600, 0.78)
+                scale = math.clamp(scale, 0.5, 0.78)
+
+                local s = holder:FindFirstChildOfClass("UIScale")
+                if not s then
+                    s = Instance.new("UIScale")
+                    s.Parent = holder
                 end
+                s.Scale = scale
+
+                -- Anchor near the top so the keyboard / bottom safe area can't
+                -- cover the menu on phones.
+                holder.AnchorPoint = Vector2.new(0.5, 0)
+                holder.Position = UDim2.new(0.5, 0, 0, 54)
             end
+
+            applyMobileScale()
+            pcall(function()
+                workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyMobileScale)
+            end)
         end
 
-        UserInputService.TouchStarted:Connect(function(touch, processed)
-            if processed then return end
-            local gui = game:GetService("Players").LocalPlayer.PlayerGui
-            local objs = game:GetService("CoreGui"):GetGuiObjectsAtPosition(touch.Position.X, touch.Position.Y)
-            for _, obj in ipairs(objs) do
-                if obj:IsA("GuiButton") then
-                    obj:FireButton1Down()
-                elseif obj:IsA("TextBox") then
-                    obj:CaptureFocus()
-                end
-            end
-        end)
-
-        UserInputService.TouchEnded:Connect(function(touch, processed)
-            if processed then return end
-            local objs = game:GetService("CoreGui"):GetGuiObjectsAtPosition(touch.Position.X, touch.Position.Y)
-            for _, obj in ipairs(objs) do
-                if obj:IsA("GuiButton") then
-                    obj:FireButton1Up()
-                end
-            end
-        end)
+        -- Touch clicks are handled inside the patched Linoria source loaded at
+        -- startup; no CoreGui FireButton1 bridge is needed (and it never
+        -- reached Linoria's InputBegan handlers anyway).
     end)
 end
 
-local Tabs = {
-    Visuals  = Window:AddTab("Visuals"),
-    Combat   = Window:AddTab("Combat"),
-    Movement = Window:AddTab("Movement"),
-    Misc     = Window:AddTab("Misc"),
-    World    = Window:AddTab("World"),
-    Config   = Window:AddTab("Config"),
+resolvedCaches.LabelRefs= {}
+-- Some ids resolve to plain tables without SetVisible, and SaveManager Load
+-- replays every callback at startup. Type-check plus pcall means a bad option
+-- can never throw here; this runs on toggles, not per frame.
+local function sv(ids, v)
+    for i = 1, #ids do
+        local opt = Options[ids[i]]
+        if opt then
+            local setVisible = opt.SetVisible
+            if type(setVisible) == "function" then pcall(setVisible, opt, v) end
+        end
+    end
+end
+local function sr(keys, v)
+    for i = 1, #keys do
+        local ref = resolvedCaches.LabelRefs[keys[i]]
+        if ref then
+            local setVisible = ref.SetVisible
+            if type(setVisible) == "function" then pcall(setVisible, ref, v) end
+        end
+    end
+end
+
+resolvedCaches.Tabs= {
+    Visuals   = resolvedCaches.Window:AddTab("Visuals"),
+    Effects   = resolvedCaches.Window:AddTab("Effects"),
+    Cosmetics = resolvedCaches.Window:AddTab("Cosmetics"),
+    Combat    = resolvedCaches.Window:AddTab("Combat"),
+    Movement  = resolvedCaches.Window:AddTab("Movement"),
+    Misc      = resolvedCaches.Window:AddTab("Misc"),
+    World     = resolvedCaches.Window:AddTab("World"),
+    Config    = resolvedCaches.Window:AddTab("Config"),
 }
 
-local ESPBox = Tabs.Visuals:AddLeftGroupbox("ESP")
+resolvedCaches.ESPBox= resolvedCaches.Tabs.Visuals:AddLeftGroupbox("ESP")
 
-ESPBox:AddToggle("ESPEnabled", {
-    Text = "Enable ESP", Default = Config.ESP.Enabled,
-    Callback = function(v) Config.ESP.Enabled = v end,
+resolvedCaches.ESPBox:AddToggle("ESPEnabled", {
+    Text = "Enable ESP", Default = resolvedCaches.Config.ESP.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.ESP.Enabled = v
+        sv({"ESPBoxStyle","ESPSkeleton","ESPChinaHat","ESPTracers","ESPTracerPosition","ESPName","ESPHealth","ESPHealthBar","ESPDistance","ESPTeamCheck","ESPMaxDistance"}, v)
+        sr({"ESPSkeletonColor","ESPChinaHatColor","ESPTracerColor","ESPBoxColor","ESPNameColor","ESPHealthColor"}, v)
+    end,
 })
-ESPBox:AddDropdown("ESPBoxStyle", {
+resolvedCaches.ESPBox:AddDropdown("ESPBoxStyle", {
     Values = { "None", "2D", "Filled", "3D" }, Default = 2,
     Text = "Box Style",
-    Callback = function(v) Config.ESP.BoxStyle = v end,
+    Callback = function(v) resolvedCaches.Config.ESP.BoxStyle = v end,
 })
-ESPBox:AddToggle("ESPSkeleton", {
-    Text = "Skeleton", Default = Config.ESP.Skeleton,
-    Callback = function(v) Config.ESP.Skeleton = v end,
+resolvedCaches.ESPBox:AddToggle("ESPSkeleton", {
+    Text = "Skeleton", Default = resolvedCaches.Config.ESP.Skeleton,
+    Callback = function(v) resolvedCaches.Config.ESP.Skeleton = v end,
 })
-ESPBox:AddLabel("Skeleton Color"):AddColorPicker("ESPSkeletonColor", {
-    Default = Config.ESP.SkeletonColor, Title = "Skeleton Color",
-    Callback = function(v) Config.ESP.SkeletonColor = v end,
+resolvedCaches.LabelRefs.ESPSkeletonColor = resolvedCaches.ESPBox:AddLabel("Skeleton Color")
+resolvedCaches.LabelRefs.ESPSkeletonColor:AddColorPicker("ESPSkeletonColor", {
+    Default = resolvedCaches.Config.ESP.SkeletonColor, Title = "Skeleton Color",
+    Callback = function(v) resolvedCaches.Config.ESP.SkeletonColor = v end,
 })
-ESPBox:AddToggle("ESPChinaHat", {
-    Text = "China Hat", Default = Config.ESP.ChinaHat,
-    Callback = function(v) Config.ESP.ChinaHat = v end,
+resolvedCaches.ESPBox:AddToggle("ESPChinaHat", {
+    Text = "China Hat", Default = resolvedCaches.Config.ESP.ChinaHat,
+    Callback = function(v) resolvedCaches.Config.ESP.ChinaHat = v end,
 })
-ESPBox:AddLabel("China Hat Color"):AddColorPicker("ESPChinaHatColor", {
-    Default = Config.ESP.ChinaHatColor, Title = "China Hat Color",
-    Callback = function(v) Config.ESP.ChinaHatColor = v end,
+resolvedCaches.LabelRefs.ESPChinaHatColor = resolvedCaches.ESPBox:AddLabel("China Hat Color")
+resolvedCaches.LabelRefs.ESPChinaHatColor:AddColorPicker("ESPChinaHatColor", {
+    Default = resolvedCaches.Config.ESP.ChinaHatColor, Title = "China Hat Color",
+    Callback = function(v) resolvedCaches.Config.ESP.ChinaHatColor = v end,
 })
-ESPBox:AddToggle("ESPTracers", {
-    Text = "Tracers", Default = Config.ESP.Tracers,
-    Callback = function(v) Config.ESP.Tracers = v end,
+resolvedCaches.ESPBox:AddToggle("ESPTracers", {
+    Text = "Tracers", Default = resolvedCaches.Config.ESP.Tracers,
+    Callback = function(v) resolvedCaches.Config.ESP.Tracers = v end,
 })
-ESPBox:AddLabel("Tracer Color"):AddColorPicker("ESPTracerColor", {
-    Default = Config.ESP.TracerColor, Title = "Tracer Color",
-    Callback = function(v) Config.ESP.TracerColor = v end,
+resolvedCaches.LabelRefs.ESPTracerColor = resolvedCaches.ESPBox:AddLabel("Tracer Color")
+resolvedCaches.LabelRefs.ESPTracerColor:AddColorPicker("ESPTracerColor", {
+    Default = resolvedCaches.Config.ESP.TracerColor, Title = "Tracer Color",
+    Callback = function(v) resolvedCaches.Config.ESP.TracerColor = v end,
 })
-ESPBox:AddDropdown("ESPTracerPosition", {
-    Values = { "Top", "Middle", "Bottom" }, Default = 3,
+resolvedCaches.ESPBox:AddDropdown("ESPTracerPosition", {
+    Values = { "Top", "Middle", "Bottom", "Mouse" }, Default = 4,
     Text = "Tracer Position",
-    Callback = function(v) Config.ESP.TracerPosition = v end,
+    Callback = function(v) resolvedCaches.Config.ESP.TracerPosition = v end,
 })
-ESPBox:AddSlider("ESPHitConfirmWindow", {
-    Text = "Hit Confirm Window (sec)", Default = Config.ESP.HitConfirmWindow,
-    Min = 0.1, Max = 2, Rounding = 2, Compact = false,
-    Callback = function(v) Config.ESP.HitConfirmWindow = v end,
+resolvedCaches.ESPBox:AddToggle("ESPName", {
+    Text = "Names", Default = resolvedCaches.Config.ESP.Name,
+    Callback = function(v) resolvedCaches.Config.ESP.Name = v end,
+})
+resolvedCaches.ESPBox:AddToggle("ESPHealth", {
+    Text = "Health", Default = resolvedCaches.Config.ESP.Health,
+    Callback = function(v) resolvedCaches.Config.ESP.Health = v end,
+})
+resolvedCaches.ESPBox:AddToggle("ESPHealthBar", {
+    Text = "Health Bar", Default = resolvedCaches.Config.ESP.HealthBar,
+    Callback = function(v) resolvedCaches.Config.ESP.HealthBar = v end,
+})
+resolvedCaches.ESPBox:AddToggle("ESPDistance", {
+    Text = "Distance", Default = resolvedCaches.Config.ESP.Distance,
+    Callback = function(v) resolvedCaches.Config.ESP.Distance = v end,
+})
+resolvedCaches.ESPBox:AddToggle("ESPTeamCheck", {
+    Text = "Skip Teammates", Default = resolvedCaches.Config.ESP.TeamCheck,
+    Callback = function(v) resolvedCaches.Config.ESP.TeamCheck = v end,
+})
+resolvedCaches.ESPBox:AddSlider("ESPMaxDistance", {
+    Text = "Max Distance", Default = resolvedCaches.Config.ESP.MaxDistance,
+    Min = 100, Max = 5000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.MaxDistance = v end,
+})
+resolvedCaches.LabelRefs.ESPBoxColor = resolvedCaches.ESPBox:AddLabel("Box Color")
+resolvedCaches.LabelRefs.ESPBoxColor:AddColorPicker("ESPBoxColor", {
+    Default = resolvedCaches.Config.ESP.BoxColor, Title = "Box Color",
+    Callback = function(v) resolvedCaches.Config.ESP.BoxColor = v end,
+})
+resolvedCaches.LabelRefs.ESPNameColor = resolvedCaches.ESPBox:AddLabel("Name/Distance Color")
+resolvedCaches.LabelRefs.ESPNameColor:AddColorPicker("ESPNameColor", {
+    Default = resolvedCaches.Config.ESP.NameColor, Title = "Name/Distance Color",
+    Callback = function(v) resolvedCaches.Config.ESP.NameColor = v end,
+})
+resolvedCaches.LabelRefs.ESPHealthColor = resolvedCaches.ESPBox:AddLabel("Health Color")
+resolvedCaches.LabelRefs.ESPHealthColor:AddColorPicker("ESPHealthColor", {
+    Default = resolvedCaches.Config.ESP.HealthColor, Title = "Health Color",
+    Callback = function(v) resolvedCaches.Config.ESP.HealthColor = v end,
 })
 
-ESPBox:AddLabel("Hit Confirm Fire Key"):AddKeyPicker("HitConfirmKey", {
+resolvedCaches.HitConfirmBox= resolvedCaches.Tabs.Effects:AddLeftGroupbox("Hit Confirm")
+
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitConfirmWindow", {
+    Text = "Confirm Window (sec)", Default = resolvedCaches.Config.ESP.HitConfirmWindow,
+    Min = 0.1, Max = 2, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitConfirmWindow = v end,
+})
+resolvedCaches.LabelRefs.HitConfirmKey = resolvedCaches.HitConfirmBox:AddLabel("Fire Key")
+resolvedCaches.LabelRefs.HitConfirmKey:AddKeyPicker("HitConfirmKey", {
     Default = "MB1", Mode = "Hold", Text = "Hit Confirm Fire Key",
 })
-ESPBox:AddToggle("ESPHitSound", {
-    Text = "Hit Sound", Default = Config.ESP.HitSoundEnabled,
-    Callback = function(v) Config.ESP.HitSoundEnabled = v end,
+resolvedCaches.HitConfirmBox:AddToggle("ESPHitSound", {
+    Text = "Hit Sound", Default = resolvedCaches.Config.ESP.HitSoundEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.ESP.HitSoundEnabled = v
+        sv({"ESPHitSoundName","ESPHitSoundVolume"}, v)
+    end,
 })
-ESPBox:AddDropdown("ESPHitSoundName", {
+resolvedCaches.HitConfirmBox:AddDropdown("ESPHitSoundName", {
     Values = { "Default", "Bell", "Bubble", "Pop", "Fatality", "Bonk", "Minecraft", "MarioCoin", "CSGO", "TF2Crit", "Cod", "Lazer", "Neverlose" },
-    Default = 1, Text = "Hit Sound Type",
-    Callback = function(v) Config.ESP.HitSoundName = v end,
+    Default = 1, Text = "Hit Sound",
+    Callback = function(v) resolvedCaches.Config.ESP.HitSoundName = v end,
 })
-ESPBox:AddSlider("ESPHitSoundVolume", {
-    Text = "Hit Sound Volume", Default = Config.ESP.HitSoundVolume,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.ESP.HitSoundVolume = v end,
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitSoundVolume", {
+    Text = "Hit Sound Volume", Default = resolvedCaches.Config.ESP.HitSoundVolume,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitSoundVolume = v end,
 })
-ESPBox:AddToggle("ESPHitNotify", {
-    Text = "Hit Notifications", Default = Config.ESP.HitNotifyEnabled,
-    Callback = function(v) Config.ESP.HitNotifyEnabled = v end,
+resolvedCaches.HitConfirmBox:AddToggle("ESPHitNotify", {
+    Text = "Hit Notifications", Default = resolvedCaches.Config.ESP.HitNotifyEnabled,
+    Callback = function(v) resolvedCaches.Config.ESP.HitNotifyEnabled = v end,
 })
-ESPBox:AddToggle("ESPKillNotify", {
-    Text = "Kill Notifications", Default = Config.ESP.KillNotifyEnabled,
-    Callback = function(v) Config.ESP.KillNotifyEnabled = v end,
+resolvedCaches.HitConfirmBox:AddToggle("ESPHitNumbers", {
+    Text = "Hit Numbers", Default = resolvedCaches.Config.ESP.HitNumbersEnabled,
+    Callback = function(v) resolvedCaches.Config.ESP.HitNumbersEnabled = v end,
 })
-ESPBox:AddToggle("ESPHitNumbers", {
-    Text = "Hit Numbers", Default = Config.ESP.HitNumbersEnabled,
-    Callback = function(v) Config.ESP.HitNumbersEnabled = v end,
+resolvedCaches.LabelRefs.ESPHitNumberColor = resolvedCaches.HitConfirmBox:AddLabel("Hit Number Color")
+resolvedCaches.LabelRefs.ESPHitNumberColor:AddColorPicker("ESPHitNumberColor", {
+    Default = resolvedCaches.Config.ESP.HitNumberColor, Title = "Hit Number Color",
+    Callback = function(v) resolvedCaches.Config.ESP.HitNumberColor = v end,
 })
-ESPBox:AddLabel("Hit Number Color"):AddColorPicker("ESPHitNumberColor", {
-    Default = Config.ESP.HitNumberColor, Title = "Hit Number Color",
-    Callback = function(v) Config.ESP.HitNumberColor = v end,
+resolvedCaches.HitConfirmBox:AddToggle("ESPHitFX", {
+    Text = "Hit FX", Default = resolvedCaches.Config.ESP.HitFXEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.ESP.HitFXEnabled = v
+        sv({"ESPHitFXPreset","ESPHitFXCustomId","ESPHitFXDuration","ESPHitFXEmitCount"}, v)
+    end,
 })
-ESPBox:AddToggle("ESPHitFX", {
-    Text = "Hit FX (Real VFX)", Default = Config.ESP.HitFXEnabled,
-    Callback = function(v) Config.ESP.HitFXEnabled = v end,
-})
-ESPBox:AddDropdown("ESPHitFXPreset", {
+resolvedCaches.HitConfirmBox:AddDropdown("ESPHitFXPreset", {
     Values = { "Custom", "Burst", "Sparks", "Gun", "Glitch" }, Default = 1,
     Text = "Hit FX Preset",
     Callback = function(v)
-        Config.ESP.HitFXPreset = v
+        resolvedCaches.Config.ESP.HitFXPreset = v
         if v ~= "Custom" then
-            Config.ESP.HitFXCustomId = HITFX_PRESETS[v]
-            if Options.ESPHitFXCustomId then Options.ESPHitFXCustomId:SetValue(HITFX_PRESETS[v]) end
+            resolvedCaches.Config.ESP.HitFXCustomId = resolvedCaches.HITFX_PRESETS[v]
+            if Options.ESPHitFXCustomId then Options.ESPHitFXCustomId:SetValue(resolvedCaches.HITFX_PRESETS[v]) end
         end
     end,
 })
-ESPBox:AddInput("ESPHitFXCustomId", {
-    Text = "Custom Hit FX Asset Id", Default = Config.ESP.HitFXCustomId,
+resolvedCaches.HitConfirmBox:AddInput("ESPHitFXCustomId", {
+    Text = "Custom Hit FX Asset Id", Default = resolvedCaches.Config.ESP.HitFXCustomId,
     Numeric = true,
     Callback = function(v)
-        Config.ESP.HitFXCustomId = v
-        Config.ESP.HitFXPreset = "Custom"
+        resolvedCaches.Config.ESP.HitFXCustomId = v
+        resolvedCaches.Config.ESP.HitFXPreset = "Custom"
     end,
 })
-ESPBox:AddSlider("ESPHitFXDuration", {
-    Text = "Hit FX Duration", Default = Config.ESP.HitFXDuration,
-    Min = 0.5, Max = 10, Rounding = 1, Compact = false,
-    Callback = function(v) Config.ESP.HitFXDuration = v end,
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitFXDuration", {
+    Text = "Hit FX Duration", Default = resolvedCaches.Config.ESP.HitFXDuration,
+    Min = 0.5, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitFXDuration = v end,
 })
-ESPBox:AddSlider("ESPHitFXEmitCount", {
-    Text = "Hit FX Particle Count", Default = Config.ESP.HitFXEmitCount,
-    Min = 1, Max = 100, Rounding = 0, Compact = false,
-    Callback = function(v) Config.ESP.HitFXEmitCount = v end,
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitFXEmitCount", {
+    Text = "Hit FX Particles", Default = resolvedCaches.Config.ESP.HitFXEmitCount,
+    Min = 1, Max = 100, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitFXEmitCount = v end,
 })
-ESPBox:AddToggle("ESPHitChams", {
-    Text = "Hit Chams (freeze + fade on hit)", Default = Config.ESP.HitChamsEnabled,
-    Callback = function(v) Config.ESP.HitChamsEnabled = v end,
+resolvedCaches.HitConfirmBox:AddToggle("ESPHitChams", {
+    Text = "Hit Chams", Default = resolvedCaches.Config.ESP.HitChamsEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.ESP.HitChamsEnabled = v
+        sv({"ESPHitChamsFillTransparency","ESPHitChamsDuration"}, v)
+        sr({"ESPHitChamsColor","ESPHitChamsOutlineColor"}, v)
+    end,
 })
-ESPBox:AddLabel("Hit Chams Fill Color"):AddColorPicker("ESPHitChamsColor", {
-    Default = Config.ESP.HitChamsColor, Title = "Hit Chams Fill Color",
-    Callback = function(v) Config.ESP.HitChamsColor = v end,
+resolvedCaches.LabelRefs.ESPHitChamsColor = resolvedCaches.HitConfirmBox:AddLabel("Hit Chams Fill")
+resolvedCaches.LabelRefs.ESPHitChamsColor:AddColorPicker("ESPHitChamsColor", {
+    Default = resolvedCaches.Config.ESP.HitChamsColor, Title = "Hit Chams Fill Color",
+    Callback = function(v) resolvedCaches.Config.ESP.HitChamsColor = v end,
 })
-ESPBox:AddSlider("ESPHitChamsFillTransparency", {
-    Text = "Hit Chams Fill Transparency", Default = Config.ESP.HitChamsFillTransparency,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.ESP.HitChamsFillTransparency = v end,
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitChamsFillTransparency", {
+    Text = "Fill Transparency", Default = resolvedCaches.Config.ESP.HitChamsFillTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitChamsFillTransparency = v end,
 })
-ESPBox:AddLabel("Hit Chams Outline Color"):AddColorPicker("ESPHitChamsOutlineColor", {
-    Default = Config.ESP.HitChamsOutlineColor, Title = "Hit Chams Outline Color",
-    Callback = function(v) Config.ESP.HitChamsOutlineColor = v end,
+resolvedCaches.LabelRefs.ESPHitChamsOutlineColor = resolvedCaches.HitConfirmBox:AddLabel("Hit Chams Outline")
+resolvedCaches.LabelRefs.ESPHitChamsOutlineColor:AddColorPicker("ESPHitChamsOutlineColor", {
+    Default = resolvedCaches.Config.ESP.HitChamsOutlineColor, Title = "Hit Chams Outline Color",
+    Callback = function(v) resolvedCaches.Config.ESP.HitChamsOutlineColor = v end,
 })
-ESPBox:AddSlider("ESPHitChamsDuration", {
-    Text = "Hit Chams Fade Duration", Default = Config.ESP.HitChamsDuration,
-    Min = 0.5, Max = 10, Rounding = 1, Compact = false,
-    Callback = function(v) Config.ESP.HitChamsDuration = v end,
+resolvedCaches.HitConfirmBox:AddSlider("ESPHitChamsDuration", {
+    Text = "Hit Chams Duration", Default = resolvedCaches.Config.ESP.HitChamsDuration,
+    Min = 0.5, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.HitChamsDuration = v end,
 })
-ESPBox:AddToggle("ESPKillAura", {
-    Text = "Kill Aura (plays on their death)", Default = Config.ESP.KillAuraEnabled,
-    Callback = function(v) Config.ESP.KillAuraEnabled = v end,
+
+resolvedCaches.KillEffectsBox= resolvedCaches.Tabs.Effects:AddLeftGroupbox("Kill Effects")
+
+resolvedCaches.KillEffectsBox:AddToggle("ESPKillNotify", {
+    Text = "Kill Notifications", Default = resolvedCaches.Config.ESP.KillNotifyEnabled,
+    Callback = function(v) resolvedCaches.Config.ESP.KillNotifyEnabled = v end,
 })
-ESPBox:AddDropdown("ESPKillAuraPreset", {
+resolvedCaches.KillEffectsBox:AddToggle("ESPKillAura", {
+    Text = "Kill Aura", Default = resolvedCaches.Config.ESP.KillAuraEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.ESP.KillAuraEnabled = v
+        sv({"ESPKillAuraPreset","ESPKillAuraCustomId","ESPKillAuraDuration","ESPKillAuraEmitCount"}, v)
+    end,
+})
+resolvedCaches.KillEffectsBox:AddDropdown("ESPKillAuraPreset", {
     Values = { "Custom", "VFXAuras", "DarknestAura", "WingsAura", "TheAura", "SungJinwooAura", "BlueFireVFX", "RedAuraVFX", "FourAurasPack", "AuraVFX", "SaiyanAura", "LightningAura", "AuraRNG", "MultiAuraPack" }, Default = 1,
     Text = "Kill Aura Preset",
     Callback = function(v)
-        Config.ESP.KillAuraPreset = v
+        resolvedCaches.Config.ESP.KillAuraPreset = v
         if v ~= "Custom" then
-            Config.ESP.KillAuraCustomId = AURA_PRESETS[v]
-            if Options.ESPKillAuraCustomId then Options.ESPKillAuraCustomId:SetValue(AURA_PRESETS[v]) end
+            resolvedCaches.Config.ESP.KillAuraCustomId = resolvedCaches.AURA_PRESETS[v]
+            if Options.ESPKillAuraCustomId then Options.ESPKillAuraCustomId:SetValue(resolvedCaches.AURA_PRESETS[v]) end
         end
     end,
 })
-ESPBox:AddInput("ESPKillAuraCustomId", {
-    Text = "Custom Kill Aura Asset Id", Default = Config.ESP.KillAuraCustomId,
+resolvedCaches.KillEffectsBox:AddInput("ESPKillAuraCustomId", {
+    Text = "Custom Kill Aura Asset Id", Default = resolvedCaches.Config.ESP.KillAuraCustomId,
     Numeric = true,
     Callback = function(v)
-        Config.ESP.KillAuraCustomId = v
-        Config.ESP.KillAuraPreset = "Custom"
+        resolvedCaches.Config.ESP.KillAuraCustomId = v
+        resolvedCaches.Config.ESP.KillAuraPreset = "Custom"
     end,
 })
-ESPBox:AddSlider("ESPKillAuraDuration", {
-    Text = "Kill Aura Duration", Default = Config.ESP.KillAuraDuration,
-    Min = 0.5, Max = 10, Rounding = 1, Compact = false,
-    Callback = function(v) Config.ESP.KillAuraDuration = v end,
+resolvedCaches.KillEffectsBox:AddSlider("ESPKillAuraDuration", {
+    Text = "Kill Aura Duration", Default = resolvedCaches.Config.ESP.KillAuraDuration,
+    Min = 0.5, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.KillAuraDuration = v end,
 })
-ESPBox:AddSlider("ESPKillAuraEmitCount", {
-    Text = "Kill Aura Particle Count", Default = Config.ESP.KillAuraEmitCount,
-    Min = 1, Max = 100, Rounding = 0, Compact = false,
-    Callback = function(v) Config.ESP.KillAuraEmitCount = v end,
-})
-ESPBox:AddToggle("ESPName", {
-    Text = "Names", Default = Config.ESP.Name,
-    Callback = function(v) Config.ESP.Name = v end,
-})
-ESPBox:AddToggle("ESPHealth", {
-    Text = "Health", Default = Config.ESP.Health,
-    Callback = function(v) Config.ESP.Health = v end,
-})
-ESPBox:AddToggle("ESPHealthBar", {
-    Text = "Health Bar", Default = Config.ESP.HealthBar,
-    Callback = function(v) Config.ESP.HealthBar = v end,
-})
-ESPBox:AddToggle("ESPDistance", {
-    Text = "Distance", Default = Config.ESP.Distance,
-    Callback = function(v) Config.ESP.Distance = v end,
-})
-ESPBox:AddToggle("ESPTeamCheck", {
-    Text = "Skip Teammates", Default = Config.ESP.TeamCheck,
-    Callback = function(v) Config.ESP.TeamCheck = v end,
-})
-ESPBox:AddSlider("ESPMaxDistance", {
-    Text = "Max Distance", Default = Config.ESP.MaxDistance,
-    Min = 100, Max = 5000, Rounding = 0, Compact = false,
-    Callback = function(v) Config.ESP.MaxDistance = v end,
-})
-ESPBox:AddLabel("Box Color"):AddColorPicker("ESPBoxColor", {
-    Default = Config.ESP.BoxColor, Title = "Box Color",
-    Callback = function(v) Config.ESP.BoxColor = v end,
-})
-ESPBox:AddLabel("Name/Distance Color"):AddColorPicker("ESPNameColor", {
-    Default = Config.ESP.NameColor, Title = "Name/Distance Color",
-    Callback = function(v) Config.ESP.NameColor = v end,
-})
-ESPBox:AddLabel("Health Color"):AddColorPicker("ESPHealthColor", {
-    Default = Config.ESP.HealthColor, Title = "Health Color",
-    Callback = function(v) Config.ESP.HealthColor = v end,
+resolvedCaches.KillEffectsBox:AddSlider("ESPKillAuraEmitCount", {
+    Text = "Kill Aura Particles", Default = resolvedCaches.Config.ESP.KillAuraEmitCount,
+    Min = 1, Max = 100, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.ESP.KillAuraEmitCount = v end,
 })
 
-local ChamsBox = Tabs.Visuals:AddRightGroupbox("Chams")
+resolvedCaches.ChamsBox= resolvedCaches.Tabs.Visuals:AddRightGroupbox("Chams")
 
-ChamsBox:AddToggle("ChamsEnabled", {
-    Text = "Enable Chams", Default = Config.Chams.Enabled,
-    Callback = function(v) Config.Chams.Enabled = v end,
+resolvedCaches.ChamsBox:AddToggle("ChamsEnabled", {
+    Text = "Enable Chams", Default = resolvedCaches.Config.Chams.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.Chams.Enabled = v
+        sv({"ChamsThroughWalls","ChamsStyle","ChamsMaterial","ChamsTexturePreset","ChamsTextureId","ChamsFillTransparency","ChamsOutlineTransparency","ChamsSelfEnabled","ChamsGunEnabled"}, v)
+        sr({"ChamsFillColor","ChamsOutlineColor"}, v)
+        local selfOn = v and resolvedCaches.Config.Chams.SelfEnabled
+        sr({"ChamsSelfColor"}, selfOn)
+        local gunOn = v and resolvedCaches.Config.Chams.GunEnabled
+        sv({"ChamsGunFillTransparency"}, gunOn)
+        sr({"ChamsGunColor","ChamsGunOutlineColor"}, gunOn)
+    end,
 })
-ChamsBox:AddToggle("ChamsThroughWalls", {
-    Text = "Show Through Walls", Default = Config.Chams.ThroughWalls,
-    Callback = function(v) Config.Chams.ThroughWalls = v end,
+resolvedCaches.ChamsBox:AddToggle("ChamsThroughWalls", {
+    Text = "Show Through Walls", Default = resolvedCaches.Config.Chams.ThroughWalls,
+    Callback = function(v) resolvedCaches.Config.Chams.ThroughWalls = v end,
 })
-ChamsBox:AddDropdown("ChamsStyle", {
+resolvedCaches.ChamsBox:AddDropdown("ChamsStyle", {
     Values = { "Color", "Material", "Texture" }, Default = 2,
-    Text = "Skin Style",
-    Callback = function(v) Config.Chams.Style = v end,
+    Text = "Style",
+    Callback = function(v) resolvedCaches.Config.Chams.Style = v end,
 })
-ChamsBox:AddDropdown("ChamsMaterial", {
+resolvedCaches.ChamsBox:AddDropdown("ChamsMaterial", {
 
     Values = { "Neon", "Glass", "Foil", "Metal", "SmoothPlastic", "Ice", "ForceField",
                "Marble", "Granite", "DiamondPlate", "CorrodedMetal" }, Default = 1,
-    Text = "Material (Style = Material)",
-    Callback = function(v) Config.Chams.MaterialName = v end,
+    Text = "Material",
+    Callback = function(v) resolvedCaches.Config.Chams.MaterialName = v end,
 })
-ChamsBox:AddDropdown("ChamsTexturePreset", {
+resolvedCaches.ChamsBox:AddDropdown("ChamsTexturePreset", {
     Values = { "Custom", "Chrome", "Hologram", "CarbonFiber", "WoodTexture" }, Default = 1,
-    Text = "Texture Preset (Style = Texture)",
+    Text = "Texture Preset",
     Callback = function(v)
-        Config.Chams.TexturePreset = v
+        resolvedCaches.Config.Chams.TexturePreset = v
         if v ~= "Custom" then
-            Config.Chams.TextureId = TEXTURE_PRESETS[v]
-            if Options.ChamsTextureId then Options.ChamsTextureId:SetValue(TEXTURE_PRESETS[v]) end
+            resolvedCaches.Config.Chams.TextureId = resolvedCaches.TEXTURE_PRESETS[v]
+            if Options.ChamsTextureId then Options.ChamsTextureId:SetValue(resolvedCaches.TEXTURE_PRESETS[v]) end
         end
     end,
 })
-ChamsBox:AddInput("ChamsTextureId", {
-    Text = "Custom Texture Asset Id", Default = Config.Chams.TextureId,
+resolvedCaches.ChamsBox:AddInput("ChamsTextureId", {
+    Text = "Custom Texture Asset Id", Default = resolvedCaches.Config.Chams.TextureId,
     Numeric = true,
     Callback = function(v)
-        Config.Chams.TextureId = v
-        Config.Chams.TexturePreset = "Custom"
+        resolvedCaches.Config.Chams.TextureId = v
+        resolvedCaches.Config.Chams.TexturePreset = "Custom"
     end,
 })
-ChamsBox:AddLabel("Fill Color"):AddColorPicker("ChamsFillColor", {
-    Default = Config.Chams.FillColor, Title = "Fill Color",
-    Callback = function(v) Config.Chams.FillColor = v end,
+resolvedCaches.LabelRefs.ChamsFillColor = resolvedCaches.ChamsBox:AddLabel("Fill Color")
+resolvedCaches.LabelRefs.ChamsFillColor:AddColorPicker("ChamsFillColor", {
+    Default = resolvedCaches.Config.Chams.FillColor, Title = "Fill Color",
+    Callback = function(v) resolvedCaches.Config.Chams.FillColor = v end,
 })
-ChamsBox:AddSlider("ChamsFillTransparency", {
-    Text = "Fill Transparency", Default = Config.Chams.FillTransparency,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Chams.FillTransparency = v end,
+resolvedCaches.ChamsBox:AddSlider("ChamsFillTransparency", {
+    Text = "Fill Transparency", Default = resolvedCaches.Config.Chams.FillTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Chams.FillTransparency = v end,
 })
-ChamsBox:AddLabel("Outline Color"):AddColorPicker("ChamsOutlineColor", {
-    Default = Config.Chams.OutlineColor, Title = "Outline Color",
-    Callback = function(v) Config.Chams.OutlineColor = v end,
+resolvedCaches.LabelRefs.ChamsOutlineColor = resolvedCaches.ChamsBox:AddLabel("Outline Color")
+resolvedCaches.LabelRefs.ChamsOutlineColor:AddColorPicker("ChamsOutlineColor", {
+    Default = resolvedCaches.Config.Chams.OutlineColor, Title = "Outline Color",
+    Callback = function(v) resolvedCaches.Config.Chams.OutlineColor = v end,
 })
-ChamsBox:AddSlider("ChamsOutlineTransparency", {
-    Text = "Outline Transparency", Default = Config.Chams.OutlineTransparency,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Chams.OutlineTransparency = v end,
+resolvedCaches.ChamsBox:AddSlider("ChamsOutlineTransparency", {
+    Text = "Outline Transparency", Default = resolvedCaches.Config.Chams.OutlineTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Chams.OutlineTransparency = v end,
 })
-ChamsBox:AddToggle("ChamsSelfEnabled", {
-    Text = "Self Chams", Default = Config.Chams.SelfEnabled,
-    Callback = function(v) Config.Chams.SelfEnabled = v end,
+resolvedCaches.ChamsBox:AddToggle("ChamsSelfEnabled", {
+    Text = "Self Chams", Default = resolvedCaches.Config.Chams.SelfEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Chams.SelfEnabled = v
+        sv({"ChamsSelfFillTransparency","ChamsSelfOutlineTransparency"}, v)
+        sr({"ChamsSelfColor","ChamsSelfOutlineColor"}, v)
+    end,
 })
-ChamsBox:AddLabel("Self Chams Color"):AddColorPicker("ChamsSelfColor", {
-    Default = Config.Chams.SelfColor, Title = "Self Chams Color",
-    Callback = function(v) Config.Chams.SelfColor = v end,
+resolvedCaches.LabelRefs.ChamsSelfColor = resolvedCaches.ChamsBox:AddLabel("Self Chams Color")
+resolvedCaches.LabelRefs.ChamsSelfColor:AddColorPicker("ChamsSelfColor", {
+    Default = resolvedCaches.Config.Chams.SelfColor, Title = "Self Chams Color",
+    Callback = function(v) resolvedCaches.Config.Chams.SelfColor = v end,
 })
-ChamsBox:AddToggle("ChamsGunEnabled", {
-    Text = "Gun Chams", Default = Config.Chams.GunEnabled,
-    Callback = function(v) Config.Chams.GunEnabled = v end,
+resolvedCaches.ChamsBox:AddSlider("ChamsSelfFillTransparency", {
+    Text = "Self Fill Transparency", Default = resolvedCaches.Config.Chams.SelfFillTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Chams.SelfFillTransparency = v end,
 })
-ChamsBox:AddLabel("Gun Chams Color"):AddColorPicker("ChamsGunColor", {
-    Default = Config.Chams.GunColor, Title = "Gun Chams Color",
-    Callback = function(v) Config.Chams.GunColor = v end,
+resolvedCaches.LabelRefs.ChamsSelfOutlineColor = resolvedCaches.ChamsBox:AddLabel("Self Outline Color")
+resolvedCaches.LabelRefs.ChamsSelfOutlineColor:AddColorPicker("ChamsSelfOutlineColor", {
+    Default = resolvedCaches.Config.Chams.SelfOutlineColor, Title = "Self Outline Color",
+    Callback = function(v) resolvedCaches.Config.Chams.SelfOutlineColor = v end,
 })
-ChamsBox:AddSlider("ChamsGunFillTransparency", {
-    Text = "Gun Fill Transparency", Default = Config.Chams.GunFillTransparency,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Chams.GunFillTransparency = v end,
+resolvedCaches.ChamsBox:AddSlider("ChamsSelfOutlineTransparency", {
+    Text = "Self Outline Transparency", Default = resolvedCaches.Config.Chams.SelfOutlineTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Chams.SelfOutlineTransparency = v end,
 })
-ChamsBox:AddLabel("Gun Outline Color"):AddColorPicker("ChamsGunOutlineColor", {
-    Default = Config.Chams.GunOutlineColor, Title = "Gun Outline Color",
-    Callback = function(v) Config.Chams.GunOutlineColor = v end,
+resolvedCaches.ChamsBox:AddToggle("ChamsGunEnabled", {
+    Text = "Gun Chams", Default = resolvedCaches.Config.Chams.GunEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Chams.GunEnabled = v
+        sv({"ChamsGunFillTransparency","ChamsGunMaterialEnabled"}, v)
+        sr({"ChamsGunColor","ChamsGunOutlineColor"}, v)
+    end,
+})
+resolvedCaches.LabelRefs.ChamsGunColor = resolvedCaches.ChamsBox:AddLabel("Gun Chams Color")
+resolvedCaches.LabelRefs.ChamsGunColor:AddColorPicker("ChamsGunColor", {
+    Default = resolvedCaches.Config.Chams.GunColor, Title = "Gun Chams Color",
+    Callback = function(v) resolvedCaches.Config.Chams.GunColor = v end,
+})
+resolvedCaches.ChamsBox:AddSlider("ChamsGunFillTransparency", {
+    Text = "Gun Fill Transparency", Default = resolvedCaches.Config.Chams.GunFillTransparency,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Chams.GunFillTransparency = v end,
+})
+resolvedCaches.LabelRefs.ChamsGunOutlineColor = resolvedCaches.ChamsBox:AddLabel("Gun Outline Color")
+resolvedCaches.LabelRefs.ChamsGunOutlineColor:AddColorPicker("ChamsGunOutlineColor", {
+    Default = resolvedCaches.Config.Chams.GunOutlineColor, Title = "Gun Outline Color",
+    Callback = function(v) resolvedCaches.Config.Chams.GunOutlineColor = v end,
+})
+resolvedCaches.ChamsBox:AddToggle("ChamsGunMaterialEnabled", {
+    Text = "Gun Use Cham Material", Default = resolvedCaches.Config.Chams.GunMaterialEnabled,
+    Callback = function(v) resolvedCaches.Config.Chams.GunMaterialEnabled = v end,
 })
 
-local CrosshairBox = Tabs.Visuals:AddRightGroupbox("Crosshair")
-CrosshairBox:AddToggle("CrosshairEnabled", {
-    Text = "Enable Crosshair", Default = Config.Crosshair.Enabled,
-    Callback = function(v) Config.Crosshair.Enabled = v end,
+resolvedCaches.CrosshairBox= resolvedCaches.Tabs.Visuals:AddRightGroupbox("Crosshair")
+resolvedCaches.CrosshairBox:AddToggle("CrosshairEnabled", {
+    Text = "Enable Crosshair", Default = resolvedCaches.Config.Crosshair.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.Crosshair.Enabled = v
+        sv({"CrosshairLength","CrosshairThickness","CrosshairGap","CrosshairShowLabel","CrosshairFollowMouse","CrosshairLockOnTarget","CrosshairLockTargetPart","CrosshairLockRadius","CrosshairSpinEnabled"}, v)
+        sr({"CrosshairColor"}, v)
+    end,
 })
-CrosshairBox:AddSlider("CrosshairLength", {
-    Text = "Length", Default = Config.Crosshair.Length,
-    Min = 2, Max = 40, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Crosshair.Length = v end,
+resolvedCaches.CrosshairBox:AddSlider("CrosshairLength", {
+    Text = "Length", Default = resolvedCaches.Config.Crosshair.Length,
+    Min = 2, Max = 40, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Crosshair.Length = v end,
 })
-CrosshairBox:AddSlider("CrosshairThickness", {
-    Text = "Size (Thickness)", Default = Config.Crosshair.Thickness,
-    Min = 1, Max = 8, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Crosshair.Thickness = v end,
+resolvedCaches.CrosshairBox:AddSlider("CrosshairThickness", {
+    Text = "Size (Thickness)", Default = resolvedCaches.Config.Crosshair.Thickness,
+    Min = 1, Max = 8, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Crosshair.Thickness = v end,
 })
-CrosshairBox:AddSlider("CrosshairGap", {
-    Text = "Gap", Default = Config.Crosshair.Gap,
-    Min = 0, Max = 30, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Crosshair.Gap = v end,
+resolvedCaches.CrosshairBox:AddSlider("CrosshairGap", {
+    Text = "Gap", Default = resolvedCaches.Config.Crosshair.Gap,
+    Min = 0, Max = 30, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Crosshair.Gap = v end,
 })
-CrosshairBox:AddLabel("Crosshair Color"):AddColorPicker("CrosshairColor", {
-    Default = Config.Crosshair.Color, Title = "Crosshair Color",
-    Callback = function(v) Config.Crosshair.Color = v end,
+resolvedCaches.LabelRefs.CrosshairColor = resolvedCaches.CrosshairBox:AddLabel("Crosshair Color")
+resolvedCaches.LabelRefs.CrosshairColor:AddColorPicker("CrosshairColor", {
+    Default = resolvedCaches.Config.Crosshair.Color, Title = "Crosshair Color",
+    Callback = function(v) resolvedCaches.Config.Crosshair.Color = v end,
 })
-CrosshairBox:AddToggle("CrosshairShowLabel", {
-    Text = "Show \"tnd.lol\" Label", Default = Config.Crosshair.ShowLabel,
-    Callback = function(v) Config.Crosshair.ShowLabel = v end,
+resolvedCaches.CrosshairBox:AddToggle("CrosshairShowLabel", {
+    Text = "Show Label", Default = resolvedCaches.Config.Crosshair.ShowLabel,
+    Callback = function(v) resolvedCaches.Config.Crosshair.ShowLabel = v end,
 })
-CrosshairBox:AddToggle("CrosshairFollowMouse", {
-    Text = "Follow Mouse", Default = Config.Crosshair.FollowMouse,
-    Callback = function(v) Config.Crosshair.FollowMouse = v end,
+resolvedCaches.CrosshairBox:AddToggle("CrosshairFollowMouse", {
+    Text = "Follow Mouse", Default = resolvedCaches.Config.Crosshair.FollowMouse,
+    Callback = function(v) resolvedCaches.Config.Crosshair.FollowMouse = v end,
 })
-CrosshairBox:AddToggle("CrosshairLockOnTarget", {
-    Text = "Lock Crosshair Onto Target", Default = Config.Crosshair.LockOnTarget,
-    Callback = function(v) Config.Crosshair.LockOnTarget = v end,
+resolvedCaches.CrosshairBox:AddToggle("CrosshairLockOnTarget", {
+    Text = "Lock Crosshair Onto Target", Default = resolvedCaches.Config.Crosshair.LockOnTarget,
+    Callback = function(v) resolvedCaches.Config.Crosshair.LockOnTarget = v end,
+})
+resolvedCaches.CrosshairBox:AddDropdown("CrosshairLockTargetPart", {
+    Values = { "Head", "HumanoidRootPart", "Torso" }, Default = 1,
+    Text = "Lock Target Part",
+    Callback = function(v) resolvedCaches.Config.Crosshair.LockTargetPart = v end,
+})
+resolvedCaches.CrosshairBox:AddSlider("CrosshairLockRadius", {
+    Text = "Lock Radius (no combat)", Default = resolvedCaches.Config.Crosshair.LockRadius,
+    Min = 10, Max = 1000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Crosshair.LockRadius = v end,
+})
+resolvedCaches.CrosshairBox:AddToggle("CrosshairSpinEnabled", {
+    Text = "Spin", Default = resolvedCaches.Config.Crosshair.SpinEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Crosshair.SpinEnabled = v
+        if not v then resolvedCaches.Config.Crosshair.spinAngle = 0 end
+        sv({"CrosshairSpinSpeed"}, v)
+    end,
+})
+resolvedCaches.CrosshairBox:AddSlider("CrosshairSpinSpeed", {
+    Text = "Spin Speed (deg/s)", Default = resolvedCaches.Config.Crosshair.SpinSpeed,
+    Min = 10, Max = 720, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Crosshair.SpinSpeed = v end,
 })
 
-local CameraBox = Tabs.Visuals:AddLeftGroupbox("Camera")
-CameraBox:AddToggle("CameraFOVEnabled", {
-    Text = "Override FOV", Default = Config.Camera.FOVEnabled,
+resolvedCaches.CameraBox= resolvedCaches.Tabs.Visuals:AddLeftGroupbox("Camera")
+resolvedCaches.CameraBox:AddToggle("CameraFOVEnabled", {
+    Text = "Override FOV", Default = resolvedCaches.Config.Camera.FOVEnabled,
     Callback = function(v)
-        Config.Camera.FOVEnabled = v
-        Camera.FieldOfView = v and Config.Camera.FOV or originalFOV
+        resolvedCaches.Config.Camera.FOVEnabled = v
+        resolvedCaches.Camera.FieldOfView = v and resolvedCaches.Config.Camera.FOV or resolvedCaches.originalFOV
+        sv({"CameraFOV"}, v)
     end,
 })
-CameraBox:AddSlider("CameraFOV", {
-    Text = "Field of View", Default = Config.Camera.FOV,
-    Min = 1, Max = 120, Rounding = 0, Compact = false,
+resolvedCaches.CameraBox:AddSlider("CameraFOV", {
+    Text = "Field of View", Default = resolvedCaches.Config.Camera.FOV,
+    Min = 1, Max = 120, Rounding = 0, Compact = true,
     Callback = function(v)
-        Config.Camera.FOV = v
-        if Config.Camera.FOVEnabled then Camera.FieldOfView = v end
+        resolvedCaches.Config.Camera.FOV = v
+        if resolvedCaches.Config.Camera.FOVEnabled then resolvedCaches.Camera.FieldOfView = v end
     end,
 })
-local ARBox = Tabs.Visuals:AddLeftGroupbox("Aspect Ratio")
-ARBox:AddToggle("AREnabled", {
-    Text = "Enable Stretch", Default = Config.CameraStretch.Enabled,
-    Callback = function(v) Config.CameraStretch.Enabled = v end,
+resolvedCaches.ARBox= resolvedCaches.Tabs.Visuals:AddLeftGroupbox("Aspect Ratio")
+resolvedCaches.ARBox:AddToggle("AREnabled", {
+    Text = "Enable Stretch", Default = resolvedCaches.Config.CameraStretch.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.CameraStretch.Enabled = v
+        sv({"ARX","ARY"}, v)
+    end,
 })
-ARBox:AddSlider("ARX", {
-    Text = "X Scale", Default = Config.CameraStretch.X * 100,
+resolvedCaches.ARBox:AddSlider("ARX", {
+    Text = "X Scale", Default = resolvedCaches.Config.CameraStretch.X * 100,
     Min = 10, Max = 200, Rounding = 0, Suffix = "%",
-    Callback = function(v) Config.CameraStretch.X = v / 100 end,
+    Callback = function(v) resolvedCaches.Config.CameraStretch.X = v / 100 end,
 })
-ARBox:AddSlider("ARY", {
-    Text = "Y Scale", Default = Config.CameraStretch.Y * 100,
+resolvedCaches.ARBox:AddSlider("ARY", {
+    Text = "Y Scale", Default = resolvedCaches.Config.CameraStretch.Y * 100,
     Min = 10, Max = 200, Rounding = 0, Suffix = "%",
-    Callback = function(v) Config.CameraStretch.Y = v / 100 end,
+    Callback = function(v) resolvedCaches.Config.CameraStretch.Y = v / 100 end,
 })
-local AuraBox = Tabs.Visuals:AddRightGroupbox("Aura")
-AuraBox:AddToggle("AuraEnabled", {
-    Text = "Enable Aura", Default = Config.Aura.Enabled,
-    Callback = function(v) Config.Aura.Enabled = v; attachAura() end,
+resolvedCaches.AuraBox= resolvedCaches.Tabs.Cosmetics:AddLeftGroupbox("Aura")
+resolvedCaches.AuraBox:AddToggle("AuraEnabled", {
+    Text = "Enable Aura", Default = resolvedCaches.Config.Aura.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.Aura.Enabled = v
+        attachAura()
+        sv({"AuraPreset","AuraCustomId","AuraSubPart","AuraScale"}, v)
+    end,
 })
-AuraBox:AddDropdown("AuraPreset", {
+resolvedCaches.AuraBox:AddDropdown("AuraPreset", {
     Values = { "Custom", "VFXAuras", "DarknestAura", "WingsAura", "TheAura", "SungJinwooAura", "BlueFireVFX", "RedAuraVFX", "FourAurasPack", "AuraVFX", "SaiyanAura", "LightningAura", "AuraRNG", "MultiAuraPack" }, Default = 1,
     Text = "Aura Preset",
     Callback = function(v)
-        Config.Aura.Preset = v
+        resolvedCaches.Config.Aura.Preset = v
         if v ~= "Custom" then
-            Config.Aura.CustomId = AURA_PRESETS[v]
-            if Options.AuraCustomId then Options.AuraCustomId:SetValue(AURA_PRESETS[v]) end
+            resolvedCaches.Config.Aura.CustomId = resolvedCaches.AURA_PRESETS[v]
+            if Options.AuraCustomId then Options.AuraCustomId:SetValue(resolvedCaches.AURA_PRESETS[v]) end
         end
         attachAura()
     end,
 })
-AuraBox:AddInput("AuraCustomId", {
-    Text = "Custom Aura Asset Id", Default = Config.Aura.CustomId,
+resolvedCaches.AuraBox:AddInput("AuraCustomId", {
+    Text = "Custom Aura Asset Id", Default = resolvedCaches.Config.Aura.CustomId,
     Numeric = true,
     Callback = function(v)
-        Config.Aura.CustomId = v
-        Config.Aura.Preset = "Custom"
+        resolvedCaches.Config.Aura.CustomId = v
+        resolvedCaches.Config.Aura.Preset = "Custom"
         attachAura()
     end,
 })
-AuraBox:AddDropdown("AuraSubPart", {
+resolvedCaches.AuraBox:AddDropdown("AuraSubPart", {
     Values = { "(auto)" }, Default = 1,
-    Text = "Aura Sub-Part (if pack has multiple)",
+    Text = "Sub-Part",
     Callback = function(v)
-        Config.Aura.SubPart = (v ~= "(auto)") and v or ""
+        resolvedCaches.Config.Aura.SubPart = (v ~= "(auto)") and v or ""
         attachAura()
     end,
 })
-AuraBox:AddSlider("AuraScale", {
-    Text = "Aura Size", Default = Config.Aura.Scale,
-    Min = 0.25, Max = 3, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Aura.Scale = v end,
+resolvedCaches.AuraBox:AddSlider("AuraScale", {
+    Text = "Aura Size", Default = resolvedCaches.Config.Aura.Scale,
+    Min = 0.25, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Aura.Scale = v end,
 })
 
-local SelfCosmeticsBox = Tabs.Visuals:AddLeftGroupbox("Self Cosmetics")
-SelfCosmeticsBox:AddToggle("VisualsHeadless", {
-    Text = "Headless (client-sided)", Default = Config.Visuals.HeadlessEnabled,
-    Callback = function(v) Config.Visuals.HeadlessEnabled = v; applySelfCosmetics() end,
+resolvedCaches.SelfCosmeticsBox= resolvedCaches.Tabs.Cosmetics:AddLeftGroupbox("Self Cosmetics")
+resolvedCaches.SelfCosmeticsBox:AddToggle("VisualsHeadless", {
+    Text = "Headless", Default = resolvedCaches.Config.Visuals.HeadlessEnabled,
+    Callback = function(v) resolvedCaches.Config.Visuals.HeadlessEnabled = v; applySelfCosmetics() end,
 })
-SelfCosmeticsBox:AddToggle("VisualsKorblox", {
-    Text = "Korblox Legs (client-sided)", Default = Config.Visuals.KorbloxEnabled,
-    Callback = function(v) Config.Visuals.KorbloxEnabled = v; applySelfCosmetics() end,
-})
-
-local TrailsBox = Tabs.Visuals:AddRightGroupbox("Trails")
-TrailsBox:AddToggle("VisualsTrail", {
-    Text = "Movement Trail", Default = Config.Visuals.TrailEnabled,
-    Callback = function(v) Config.Visuals.TrailEnabled = v end,
-})
-TrailsBox:AddLabel("Trail Color"):AddColorPicker("VisualsTrailColor", {
-    Default = Config.Visuals.TrailColor, Title = "Trail Color",
-    Callback = function(v) Config.Visuals.TrailColor = v end,
-})
-TrailsBox:AddSlider("VisualsTrailLifetime", {
-    Text = "Trail Length (seconds)", Default = Config.Visuals.TrailLifetime,
-    Min = 0.2, Max = 3, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Visuals.TrailLifetime = v end,
-})
-TrailsBox:AddSlider("VisualsTrailWidth", {
-    Text = "Trail Width", Default = Config.Visuals.TrailWidth,
-    Min = 0.25, Max = 3, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Visuals.TrailWidth = v end,
-})
-TrailsBox:AddToggle("VisualsFootTrails", {
-    Text = "Foot Trails", Default = Config.Visuals.FootTrailsEnabled,
-    Callback = function(v) Config.Visuals.FootTrailsEnabled = v end,
-})
-TrailsBox:AddLabel("Foot Trail Color"):AddColorPicker("VisualsFootTrailColor", {
-    Default = Config.Visuals.FootTrailColor, Title = "Foot Trail Color",
-    Callback = function(v) Config.Visuals.FootTrailColor = v end,
-})
-TrailsBox:AddSlider("VisualsFootTrailLifetime", {
-    Text = "Foot Trail Length (seconds)", Default = Config.Visuals.FootTrailLifetime,
-    Min = 0.2, Max = 3, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Visuals.FootTrailLifetime = v end,
-})
-TrailsBox:AddSlider("VisualsFootTrailWidth", {
-    Text = "Foot Trail Width", Default = Config.Visuals.FootTrailWidth,
-    Min = 0.25, Max = 3, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Visuals.FootTrailWidth = v end,
+resolvedCaches.SelfCosmeticsBox:AddToggle("VisualsKorblox", {
+    Text = "Korblox Legs", Default = resolvedCaches.Config.Visuals.KorbloxEnabled,
+    Callback = function(v) resolvedCaches.Config.Visuals.KorbloxEnabled = v; applySelfCosmetics() end,
 })
 
-local OrbitTextBox = Tabs.Visuals:AddLeftGroupbox("Orbit Text")
-OrbitTextBox:AddToggle("VisualsOrbitText", {
-    Text = "Enable Orbit Text (tnd.lol)", Default = Config.Visuals.OrbitTextEnabled,
-    Callback = function(v) Config.Visuals.OrbitTextEnabled = v end,
+resolvedCaches.TrailsBox= resolvedCaches.Tabs.Cosmetics:AddRightGroupbox("Trails")
+resolvedCaches.TrailsBox:AddToggle("VisualsTrail", {
+    Text = "Movement Trail", Default = resolvedCaches.Config.Visuals.TrailEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Visuals.TrailEnabled = v
+        sv({"VisualsTrailLifetime","VisualsTrailWidth"}, v)
+        sr({"VisualsTrailColor"}, v)
+    end,
 })
-OrbitTextBox:AddLabel("Text Color"):AddColorPicker("VisualsOrbitTextColor", {
-    Default = Config.Visuals.OrbitTextColor, Title = "Text Color",
-    Callback = function(v) Config.Visuals.OrbitTextColor = v end,
+resolvedCaches.LabelRefs.VisualsTrailColor = resolvedCaches.TrailsBox:AddLabel("Trail Color")
+resolvedCaches.LabelRefs.VisualsTrailColor:AddColorPicker("VisualsTrailColor", {
+    Default = resolvedCaches.Config.Visuals.TrailColor, Title = "Trail Color",
+    Callback = function(v) resolvedCaches.Config.Visuals.TrailColor = v end,
 })
-OrbitTextBox:AddSlider("VisualsOrbitTextRadius", {
-    Text = "Orbit Radius", Default = Config.Visuals.OrbitTextRadius,
-    Min = 1, Max = 12, Rounding = 1, Compact = false,
-    Callback = function(v) Config.Visuals.OrbitTextRadius = v end,
+resolvedCaches.TrailsBox:AddSlider("VisualsTrailLifetime", {
+    Text = "Trail Length (seconds)", Default = resolvedCaches.Config.Visuals.TrailLifetime,
+    Min = 0.2, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.TrailLifetime = v end,
 })
-OrbitTextBox:AddSlider("VisualsOrbitTextSpeed", {
-    Text = "Orbit Speed", Default = Config.Visuals.OrbitTextSpeed,
-    Min = 10, Max = 360, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Visuals.OrbitTextSpeed = v end,
+resolvedCaches.TrailsBox:AddSlider("VisualsTrailWidth", {
+    Text = "Trail Width", Default = resolvedCaches.Config.Visuals.TrailWidth,
+    Min = 0.25, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.TrailWidth = v end,
 })
-OrbitTextBox:AddSlider("VisualsOrbitTextHeight", {
-    Text = "Orbit Height", Default = Config.Visuals.OrbitTextHeight,
-    Min = -3, Max = 10, Rounding = 1, Compact = false,
-    Callback = function(v) Config.Visuals.OrbitTextHeight = v end,
+resolvedCaches.TrailsBox:AddToggle("VisualsFootTrails", {
+    Text = "Foot Trails", Default = resolvedCaches.Config.Visuals.FootTrailsEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Visuals.FootTrailsEnabled = v
+        sv({"VisualsFootTrailLifetime","VisualsFootTrailWidth"}, v)
+        sr({"VisualsFootTrailColor"}, v)
+    end,
+})
+resolvedCaches.LabelRefs.VisualsFootTrailColor = resolvedCaches.TrailsBox:AddLabel("Foot Trail Color")
+resolvedCaches.LabelRefs.VisualsFootTrailColor:AddColorPicker("VisualsFootTrailColor", {
+    Default = resolvedCaches.Config.Visuals.FootTrailColor, Title = "Foot Trail Color",
+    Callback = function(v) resolvedCaches.Config.Visuals.FootTrailColor = v end,
+})
+resolvedCaches.TrailsBox:AddSlider("VisualsFootTrailLifetime", {
+    Text = "Foot Trail Length (seconds)", Default = resolvedCaches.Config.Visuals.FootTrailLifetime,
+    Min = 0.2, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.FootTrailLifetime = v end,
+})
+resolvedCaches.TrailsBox:AddSlider("VisualsFootTrailWidth", {
+    Text = "Foot Trail Width", Default = resolvedCaches.Config.Visuals.FootTrailWidth,
+    Min = 0.25, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.FootTrailWidth = v end,
 })
 
-local AimbotBox = Tabs.Combat:AddLeftGroupbox("Aimbot")
-
-AimbotBox:AddToggle("AimbotEnabled", {
-    Text = "Enable Aimbot", Default = Config.Aimbot.Enabled,
-    Callback = function(v) Config.Aimbot.Enabled = v end,
+resolvedCaches.OrbitTextBox= resolvedCaches.Tabs.Cosmetics:AddLeftGroupbox("Orbit Text")
+resolvedCaches.OrbitTextBox:AddToggle("VisualsOrbitText", {
+    Text = "Enable Orbit Text", Default = resolvedCaches.Config.Visuals.OrbitTextEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Visuals.OrbitTextEnabled = v
+        sv({"VisualsOrbitTextCount","VisualsOrbitTextBrightness","VisualsOrbitTextRadius","VisualsOrbitTextSpeed","VisualsOrbitTextHeight"}, v)
+        sr({"VisualsOrbitTextColor"}, v)
+    end,
 })
-AimbotBox:AddToggle("AimbotCenterScreenAim", {
-    Text = "Aim Off Screen-Center (not mouse cursor)", Default = Config.Aimbot.CenterScreenAim,
-    Callback = function(v) Config.Aimbot.CenterScreenAim = v end,
+resolvedCaches.LabelRefs.VisualsOrbitTextColor = resolvedCaches.OrbitTextBox:AddLabel("3D Text Color")
+resolvedCaches.LabelRefs.VisualsOrbitTextColor:AddColorPicker("VisualsOrbitTextColor", {
+    Default = resolvedCaches.Config.Visuals.OrbitTextColor, Title = "3D Text Color",
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextColor = v end,
+})
+resolvedCaches.OrbitTextBox:AddSlider("VisualsOrbitTextCount", {
+    Text = "Text Copies", Default = resolvedCaches.Config.Visuals.OrbitTextCount,
+    Min = 1, Max = 8, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextCount = math.floor(v + 0.5) end,
+})
+resolvedCaches.OrbitTextBox:AddSlider("VisualsOrbitTextBrightness", {
+    Text = "Text Brightness", Default = resolvedCaches.Config.Visuals.OrbitTextBrightness,
+    Min = 0.1, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextBrightness = v end,
+})
+resolvedCaches.OrbitTextBox:AddSlider("VisualsOrbitTextRadius", {
+    Text = "Orbit Radius", Default = resolvedCaches.Config.Visuals.OrbitTextRadius,
+    Min = 1, Max = 12, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextRadius = v end,
+})
+resolvedCaches.OrbitTextBox:AddSlider("VisualsOrbitTextSpeed", {
+    Text = "Orbit Speed", Default = resolvedCaches.Config.Visuals.OrbitTextSpeed,
+    Min = 10, Max = 360, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextSpeed = v end,
+})
+resolvedCaches.OrbitTextBox:AddSlider("VisualsOrbitTextHeight", {
+    Text = "Orbit Height", Default = resolvedCaches.Config.Visuals.OrbitTextHeight,
+    Min = -3, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Visuals.OrbitTextHeight = v end,
 })
 
-AimbotBox:AddLabel("Aimbot Key"):AddKeyPicker("AimbotKey", {
+resolvedCaches.AimbotBox= resolvedCaches.Tabs.Combat:AddLeftGroupbox("Aimbot")
+
+resolvedCaches.AimbotBox:AddToggle("AimbotEnabled", {
+    Text = "Enable Aimbot", Default = resolvedCaches.Config.Aimbot.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.Aimbot.Enabled = v
+        sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, v)
+        sr({"AimbotKey","AimbotCircleColor"}, v)
+    end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotAlwaysOn", {
+    Text = "Always On (No Hold)", Default = resolvedCaches.Config.Aimbot.AlwaysOn,
+    Callback = function(v) resolvedCaches.Config.Aimbot.AlwaysOn = v end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotCenterScreenAim", {
+    Text = "Center Screen Aim", Default = resolvedCaches.Config.Aimbot.CenterScreenAim,
+    Callback = function(v) resolvedCaches.Config.Aimbot.CenterScreenAim = v end,
+})
+
+resolvedCaches.LabelRefs.AimbotKey = resolvedCaches.AimbotBox:AddLabel("Aimbot Key")
+
+resolvedCaches.LabelRefs.AimbotKey:AddKeyPicker("AimbotKey", {
     Default = "MB2", Mode = "Hold", Text = "Aimbot Key",
 })
-AimbotBox:AddToggle("AimbotStickyAim", {
-    Text = "Sticky Aim", Default = Config.Aimbot.StickyAim,
-    Callback = function(v) Config.Aimbot.StickyAim = v; aimStickyState.target = nil end,
+resolvedCaches.AimbotBox:AddToggle("AimbotStickyAim", {
+    Text = "Sticky Aim", Default = resolvedCaches.Config.Aimbot.StickyAim,
+    Callback = function(v) resolvedCaches.Config.Aimbot.StickyAim = v; resolvedCaches.aimStickyState.target = nil end,
 })
-AimbotBox:AddSlider("AimbotFOV", {
-    Text = "FOV Radius", Default = Config.Aimbot.FOV,
-    Min = 10, Max = 500, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Aimbot.FOV = v end,
+resolvedCaches.AimbotBox:AddSlider("AimbotFOV", {
+    Text = "FOV Radius", Default = resolvedCaches.Config.Aimbot.FOV,
+    Min = 10, Max = 500, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Aimbot.FOV = v end,
 })
-AimbotBox:AddSlider("AimbotSmoothness", {
-    Text = "Smoothness (0 = Hard Lock)", Default = Config.Aimbot.Smoothness,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.Aimbot.Smoothness = v end,
+resolvedCaches.AimbotBox:AddSlider("AimbotSmoothness", {
+    Text = "Smoothness", Default = resolvedCaches.Config.Aimbot.Smoothness,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Aimbot.Smoothness = v end,
 })
-AimbotBox:AddDropdown("AimbotTargetPart", {
-    Values = { "Head", "HumanoidRootPart", "Torso" }, Default = 1,
+resolvedCaches.AimbotBox:AddDropdown("AimbotTargetPart", {
+    Values = { "Head", "HumanoidRootPart", "Torso", "Closest" }, Default = 1,
     Text = "Target Part",
-    Callback = function(v) Config.Aimbot.TargetPart = v end,
+    Callback = function(v)
+        resolvedCaches.Config.Aimbot.TargetPart = v
+        resolvedCaches.Config.Aimbot.UseClosestPart = (v == "Closest")
+        resolvedCaches.aimStickyState.target = nil
+    end,
 })
-AimbotBox:AddToggle("AimbotShowFOV", {
-    Text = "Show FOV Circle", Default = Config.Aimbot.ShowFOVCircle,
-    Callback = function(v) Config.Aimbot.ShowFOVCircle = v end,
+resolvedCaches.AimbotBox:AddToggle("AimbotShowFOV", {
+    Text = "Show FOV Circle", Default = resolvedCaches.Config.Aimbot.ShowFOVCircle,
+    Callback = function(v) resolvedCaches.Config.Aimbot.ShowFOVCircle = v end,
 })
-AimbotBox:AddLabel("FOV Circle Color"):AddColorPicker("AimbotCircleColor", {
-    Default = Config.Aimbot.CircleColor, Title = "FOV Circle Color",
-    Callback = function(v) Config.Aimbot.CircleColor = v end,
+resolvedCaches.LabelRefs.AimbotCircleColor = resolvedCaches.AimbotBox:AddLabel("FOV Circle Color")
+resolvedCaches.LabelRefs.AimbotCircleColor:AddColorPicker("AimbotCircleColor", {
+    Default = resolvedCaches.Config.Aimbot.CircleColor, Title = "FOV Circle Color",
+    Callback = function(v) resolvedCaches.Config.Aimbot.CircleColor = v end,
 })
-AimbotBox:AddToggle("AimbotVisibleCheck", {
-    Text = "Visible Check", Default = Config.Aimbot.VisibleCheck,
-    Callback = function(v) Config.Aimbot.VisibleCheck = v end,
+resolvedCaches.AimbotBox:AddToggle("AimbotVisibleCheck", {
+    Text = "Visible Check", Default = resolvedCaches.Config.Aimbot.VisibleCheck,
+    Callback = function(v) resolvedCaches.Config.Aimbot.VisibleCheck = v end,
 })
-AimbotBox:AddToggle("AimbotLookAtTarget", {
-    Text = "Force Look At Target (no key needed)", Default = Config.Aimbot.LookAtTarget,
-    Callback = function(v) Config.Aimbot.LookAtTarget = v end,
+resolvedCaches.AimbotBox:AddToggle("AimbotLookAtTarget", {
+    Text = "Look At Target", Default = resolvedCaches.Config.Aimbot.LookAtTarget,
+    Callback = function(v) resolvedCaches.Config.Aimbot.LookAtTarget = v end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotTeamCheck", {
+    Text = "Skip Teammates", Default = resolvedCaches.Config.Aimbot.TeamCheck,
+    Callback = function(v) resolvedCaches.Config.Aimbot.TeamCheck = v end,
 })
 
-local AntiAimBox = Tabs.Combat:AddLeftGroupbox("Anti-Aim")
-AntiAimBox:AddToggle("AAEnabled", {
-    Text = "Enable Anti-Aim", Default = Config.AntiAim.Enabled,
-    Callback = function(v) Config.AntiAim.Enabled = v end,
+resolvedCaches.AntiAimBox= resolvedCaches.Tabs.Combat:AddLeftGroupbox("Anti-Aim")
+resolvedCaches.AntiAimBox:AddToggle("AAEnabled", {
+    Text = "Enable Anti-Aim", Default = resolvedCaches.Config.AntiAim.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.AntiAim.Enabled = v
+        sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, v)
+    end,
 })
-AntiAimBox:AddDropdown("AAMode", {
+resolvedCaches.AntiAimBox:AddDropdown("AAMode", {
     Values = { "Spin", "Jitter", "FakeDown", "Desync", "Reverse" }, Default = 1,
     Text = "Mode",
-    Callback = function(v) Config.AntiAim.Mode = v end,
+    Callback = function(v) resolvedCaches.Config.AntiAim.Mode = v end,
 })
-AntiAimBox:AddSlider("AASpeed", {
-    Text = "Spin Speed", Default = Config.AntiAim.Speed,
-    Min = 1, Max = 60, Rounding = 0, Compact = false,
-    Callback = function(v) Config.AntiAim.Speed = v end,
+resolvedCaches.AntiAimBox:AddSlider("AASpeed", {
+    Text = "Spin Speed", Default = resolvedCaches.Config.AntiAim.Speed,
+    Min = 1, Max = 60, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.Speed = v end,
 })
-AntiAimBox:AddSlider("AADesyncRange", {
-    Text = "Desync Range (deg)", Default = Config.AntiAim.DesyncRange,
-    Min = 10, Max = 170, Rounding = 0, Compact = false,
-    Callback = function(v) Config.AntiAim.DesyncRange = v end,
+resolvedCaches.AntiAimBox:AddSlider("AADesyncRange", {
+    Text = "Desync Range", Default = resolvedCaches.Config.AntiAim.DesyncRange,
+    Min = 10, Max = 170, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.DesyncRange = v end,
 })
-AntiAimBox:AddSlider("AADesyncInterval", {
-    Text = "Desync Interval (sec)", Default = Config.AntiAim.DesyncInterval,
-    Min = 0.05, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.AntiAim.DesyncInterval = v end,
+resolvedCaches.AntiAimBox:AddSlider("AADesyncInterval", {
+    Text = "Desync Interval", Default = resolvedCaches.Config.AntiAim.DesyncInterval,
+    Min = 0.05, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.DesyncInterval = v end,
 })
-AntiAimBox:AddToggle("AAPositionJitter", {
-    Text = "Desync Position Jitter", Default = Config.AntiAim.PositionJitterEnabled,
-    Callback = function(v) Config.AntiAim.PositionJitterEnabled = v end,
+resolvedCaches.AntiAimBox:AddToggle("AAPositionJitter", {
+    Text = "Position Jitter", Default = resolvedCaches.Config.AntiAim.PositionJitterEnabled,
+    Callback = function(v) resolvedCaches.Config.AntiAim.PositionJitterEnabled = v end,
 })
-AntiAimBox:AddSlider("AAPositionJitterStrength", {
-    Text = "Position Jitter Strength (studs)", Default = Config.AntiAim.PositionJitterStrength,
-    Min = 0.5, Max = 8, Rounding = 1, Compact = false,
-    Callback = function(v) Config.AntiAim.PositionJitterStrength = v end,
+resolvedCaches.AntiAimBox:AddSlider("AAPositionJitterStrength", {
+    Text = "Jitter Strength", Default = resolvedCaches.Config.AntiAim.PositionJitterStrength,
+    Min = 0.5, Max = 8, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.PositionJitterStrength = v end,
 })
-AntiAimBox:AddSlider("AAPositionJitterInterval", {
-    Text = "Position Jitter Interval (sec)", Default = Config.AntiAim.PositionJitterInterval,
-    Min = 0.02, Max = 0.5, Rounding = 2, Compact = false,
-    Callback = function(v) Config.AntiAim.PositionJitterInterval = v end,
+resolvedCaches.AntiAimBox:AddSlider("AAPositionJitterInterval", {
+    Text = "Jitter Interval", Default = resolvedCaches.Config.AntiAim.PositionJitterInterval,
+    Min = 0.02, Max = 0.5, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.PositionJitterInterval = v end,
 })
-local SilentBox = Tabs.Combat:AddRightGroupbox("Silent Aim")
+resolvedCaches.SilentBox= resolvedCaches.Tabs.Combat:AddRightGroupbox("Silent Aim")
 
-SilentBox:AddToggle("SilentEnabled", {
-    Text = "Enable Silent Aim", Default = Config.SilentAim.Enabled,
-    Callback = function(v) Config.SilentAim.Enabled = v end,
+resolvedCaches.SilentBox:AddToggle("SilentEnabled", {
+    Text = "Enable Silent Aim", Default = resolvedCaches.Config.SilentAim.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.SilentAim.Enabled = v
+        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
+        sr({"SilentKey","SilentCircleColor"}, v)
+    end,
 })
-SilentBox:AddToggle("SilentStealthMode", {
+resolvedCaches.SilentBox:AddToggle("SilentAlwaysOn", {
+    Text = "Always On (No Hold)", Default = resolvedCaches.Config.SilentAim.AlwaysOn,
+    Callback = function(v) resolvedCaches.Config.SilentAim.AlwaysOn = v end,
+})
+resolvedCaches.SilentBox:AddButton({
+    Text = "Reset Silent Aim State",
+    Func = function()
+        resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
+        resolvedCaches.silentStickyState.target = nil
+        resolvedCaches.fireHeld = false
+        resolvedCaches.Library:Notify("Silent aim state reset.", 2)
+    end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentStealthMode", {
 
-    Text = "Stealth Mode (no __namecall, re-exec to apply)", Default = Config.SilentAim.StealthMode,
-    Callback = function(v) Config.SilentAim.StealthMode = v end,
+    Text = "Stealth Mode", Default = resolvedCaches.Config.SilentAim.StealthMode,
+    Callback = function(v) resolvedCaches.Config.SilentAim.StealthMode = v end,
 })
-SilentBox:AddToggle("SilentMagicBullet", {
-    Text = "Magic Bullet (redirect FireServer hit to head)",
-    Default = Config.SilentAim.MagicBullet,
-    Callback = function(v) Config.SilentAim.MagicBullet = v end,
+resolvedCaches.SilentBox:AddToggle("SilentWallbang", {
+    Text = "Wallbang (through walls)", Default = resolvedCaches.Config.SilentAim.Wallbang,
+    Callback = function(v) resolvedCaches.Config.SilentAim.Wallbang = v end,
 })
-SilentBox:AddToggle("SilentAutoShoot", {
-    Text = "Auto Shoot (fires when target visible, no mouse click)",
-    Default = Config.SilentAim.AutoShoot,
-    Callback = function(v) Config.SilentAim.AutoShoot = v end,
-})
-
-SilentBox:AddLabel("Fire Key"):AddKeyPicker("SilentKey", {
+resolvedCaches.LabelRefs.SilentKey = resolvedCaches.SilentBox:AddLabel("Fire Key")
+resolvedCaches.LabelRefs.SilentKey:AddKeyPicker("SilentKey", {
     Default = "MB1", Mode = "Hold", Text = "Fire Key",
 })
-SilentBox:AddToggle("SilentStickyAim", {
-    Text = "Sticky Aim", Default = Config.SilentAim.StickyAim,
-    Callback = function(v) Config.SilentAim.StickyAim = v; silentStickyState.target = nil end,
+resolvedCaches.SilentBox:AddToggle("SilentStickyAim", {
+    Text = "Sticky Aim", Default = resolvedCaches.Config.SilentAim.StickyAim,
+    Callback = function(v) resolvedCaches.Config.SilentAim.StickyAim = v; resolvedCaches.silentStickyState.target = nil end,
 })
-SilentBox:AddDropdown("SilentTargetPart", {
-    Values = { "Head", "HumanoidRootPart", "Torso" }, Default = 1,
+resolvedCaches.SilentBox:AddDropdown("SilentTargetPart", {
+    Values = { "Head", "HumanoidRootPart", "Torso", "Closest" }, Default = 1,
     Text = "Target Part",
-    Callback = function(v) Config.SilentAim.TargetPart = v end,
+    Callback = function(v)
+        resolvedCaches.Config.SilentAim.TargetPart = v
+        resolvedCaches.Config.SilentAim.UseClosestPart = (v == "Closest")
+        resolvedCaches.silentStickyState.target = nil
+    end,
 })
-SilentBox:AddDropdown("SilentMethod", {
+resolvedCaches.SilentBox:AddDropdown("SilentMethod", {
 
     Values = { "All", "Raycast", "FindPartOnRay", "MouseHit", "RemoteArgs" }, Default = 1,
     Text = "Method",
-    Callback = function(v) Config.SilentAim.Method = v end,
+    Callback = function(v) resolvedCaches.Config.SilentAim.Method = v end,
 })
-SilentBox:AddSlider("SilentRange", {
-    Text = "Range (studs)", Default = Config.SilentAim.Range,
-    Min = 50, Max = 3000, Rounding = 0, Compact = false,
-    Callback = function(v) Config.SilentAim.Range = v end,
+resolvedCaches.SilentBox:AddSlider("SilentRange", {
+    Text = "Range (studs)", Default = resolvedCaches.Config.SilentAim.Range,
+    Min = 50, Max = 3000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.Range = v end,
 })
-SilentBox:AddSlider("SilentHitChance", {
-    Text = "Hit Chance (%)", Default = Config.SilentAim.HitChance,
-    Min = 0, Max = 100, Rounding = 0, Compact = false,
-    Callback = function(v) Config.SilentAim.HitChance = v end,
+resolvedCaches.SilentBox:AddSlider("SilentHitChance", {
+    Text = "Hit Chance (%)", Default = resolvedCaches.Config.SilentAim.HitChance,
+    Min = 0, Max = 100, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.HitChance = v end,
 })
-SilentBox:AddSlider("SilentPrediction", {
-    Text = "Prediction (sec)", Default = Config.SilentAim.Prediction,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.SilentAim.Prediction = v end,
+resolvedCaches.SilentBox:AddSlider("SilentPrediction", {
+    Text = "Prediction (sec)", Default = resolvedCaches.Config.SilentAim.Prediction,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.Prediction = v end,
 })
-SilentBox:AddSlider("SilentSmoothness", {
-    Text = "Smoothness", Default = Config.SilentAim.Smoothness,
-    Min = 0, Max = 100, Rounding = 0, Compact = false,
-    Callback = function(v) Config.SilentAim.Smoothness = v end,
+resolvedCaches.SilentBox:AddSlider("SilentSmoothness", {
+    Text = "Smoothness", Default = resolvedCaches.Config.SilentAim.Smoothness,
+    Min = 0, Max = 100, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.Smoothness = v end,
 })
-SilentBox:AddToggle("SilentVisibleCheck", {
-    Text = "Visible Check", Default = Config.SilentAim.VisibleCheck,
-    Callback = function(v) Config.SilentAim.VisibleCheck = v end,
+resolvedCaches.SilentBox:AddToggle("SilentVisibleCheck", {
+    Text = "Visible Check", Default = resolvedCaches.Config.SilentAim.VisibleCheck,
+    Callback = function(v) resolvedCaches.Config.SilentAim.VisibleCheck = v end,
 })
-SilentBox:AddToggle("SilentLookAtTarget", {
-    Text = "Also Look At Target (breaks the 'invisible' part)", Default = Config.SilentAim.LookAtTarget,
-    Callback = function(v) Config.SilentAim.LookAtTarget = v end,
+resolvedCaches.SilentBox:AddToggle("SilentLookAtTarget", {
+    Text = "Look At Target", Default = resolvedCaches.Config.SilentAim.LookAtTarget,
+    Callback = function(v) resolvedCaches.Config.SilentAim.LookAtTarget = v end,
 })
-SilentBox:AddSlider("SilentFOV", {
-    Text = "FOV Radius", Default = Config.SilentAim.FOV,
-    Min = 10, Max = 1000, Rounding = 0, Compact = false,
-    Callback = function(v) Config.SilentAim.FOV = v end,
+resolvedCaches.SilentBox:AddSlider("SilentFOV", {
+    Text = "FOV Radius", Default = resolvedCaches.Config.SilentAim.FOV,
+    Min = 10, Max = 1000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.FOV = v end,
 })
-SilentBox:AddToggle("SilentShowFOV", {
-    Text = "Show FOV Circle", Default = Config.SilentAim.ShowFOVCircle,
-    Callback = function(v) Config.SilentAim.ShowFOVCircle = v end,
+resolvedCaches.SilentBox:AddToggle("SilentShowFOV", {
+    Text = "Show FOV Circle", Default = resolvedCaches.Config.SilentAim.ShowFOVCircle,
+    Callback = function(v) resolvedCaches.Config.SilentAim.ShowFOVCircle = v end,
 })
-SilentBox:AddLabel("FOV Circle Color"):AddColorPicker("SilentCircleColor", {
-    Default = Config.SilentAim.CircleColor, Title = "FOV Circle Color",
-    Callback = function(v) Config.SilentAim.CircleColor = v end,
+resolvedCaches.LabelRefs.SilentCircleColor = resolvedCaches.SilentBox:AddLabel("FOV Circle Color")
+resolvedCaches.LabelRefs.SilentCircleColor:AddColorPicker("SilentCircleColor", {
+    Default = resolvedCaches.Config.SilentAim.CircleColor, Title = "FOV Circle Color",
+    Callback = function(v) resolvedCaches.Config.SilentAim.CircleColor = v end,
 })
-SilentBox:AddToggle("SilentTargetTracer", {
-    Text = "Target Tracer", Default = Config.SilentAim.TargetTracer,
-    Callback = function(v) Config.SilentAim.TargetTracer = v end,
-})
-SilentBox:AddLabel("Tracer Color"):AddColorPicker("SilentTargetTracerColor", {
-    Default = Config.SilentAim.TargetTracerColor, Title = "Tracer Color",
-    Callback = function(v) Config.SilentAim.TargetTracerColor = v end,
-})
-
-local EmoteBox = Tabs.Misc:AddLeftGroupbox("Emote")
-EmoteBox:AddToggle("EmoteEnabled", {
-    Text = "Enable Emote", Default = Config.Emote.Enabled,
-    Callback = function(v) Config.Emote.Enabled = v; loadEmote() end,
-})
-EmoteBox:AddInput("EmoteId", {
-    Text = "Emote Animation Id", Default = Config.Emote.Id,
-    Numeric = true,
-    Callback = function(v) Config.Emote.Id = v; loadEmote() end,
-})
-EmoteBox:AddToggle("EmoteLoop", {
-    Text = "Loop Emote (stays on while moving)", Default = Config.Emote.Loop,
-    Callback = function(v) Config.Emote.Loop = v; loadEmote() end,
-})
-EmoteBox:AddSlider("EmoteSpeed", {
-    Text = "Emote Speed", Default = Config.Emote.Speed,
-    Min = 0.1, Max = 3, Rounding = 2, Compact = false,
+resolvedCaches.EmoteBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Emote")
+resolvedCaches.EmoteBox:AddToggle("EmoteEnabled", {
+    Text = "Enable Emote", Default = resolvedCaches.Config.Emote.Enabled,
     Callback = function(v)
-        Config.Emote.Speed = v
-        if emoteTrack then pcall(function() emoteTrack:AdjustSpeed(v) end) end
+        resolvedCaches.Config.Emote.Enabled = v; loadEmote()
+        sv({"EmoteId","EmoteLoop","EmoteSpeed"}, v)
+    end,
+})
+resolvedCaches.EmoteBox:AddInput("EmoteId", {
+    Text = "Emote Animation Id", Default = resolvedCaches.Config.Emote.Id,
+    Numeric = true,
+    Callback = function(v) resolvedCaches.Config.Emote.Id = v; loadEmote() end,
+})
+resolvedCaches.EmoteBox:AddToggle("EmoteLoop", {
+    Text = "Loop Emote", Default = resolvedCaches.Config.Emote.Loop,
+    Callback = function(v) resolvedCaches.Config.Emote.Loop = v; loadEmote() end,
+})
+resolvedCaches.EmoteBox:AddSlider("EmoteSpeed", {
+    Text = "Emote Speed", Default = resolvedCaches.Config.Emote.Speed,
+    Min = 0.1, Max = 3, Rounding = 2, Compact = true,
+    Callback = function(v)
+        resolvedCaches.Config.Emote.Speed = v
+        if resolvedCaches.emoteTrack then pcall(function() resolvedCaches.emoteTrack:AdjustSpeed(v) end) end
     end,
 })
 
-local TargetInfoBox = Tabs.Misc:AddRightGroupbox("Target Info")
-TargetInfoBox:AddToggle("TargetInfoEnabled", {
-    Text = "Enable Target Info Panel", Default = Config.TargetInfo.Enabled,
-    Callback = function(v) Config.TargetInfo.Enabled = v end,
-})
-
-local MovementBox = Tabs.Movement:AddLeftGroupbox("Movement")
-MovementBox:AddToggle("MovementSpeedEnabled", {
-    Text = "Speed Hack", Default = Config.Movement.SpeedEnabled,
-    Callback = function(v) Config.Movement.SpeedEnabled = v end,
-})
-MovementBox:AddSlider("MovementSpeed", {
-    Text = "Walk Speed", Default = Config.Movement.Speed,
-    Min = 16, Max = 200, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Movement.Speed = v end,
-})
-MovementBox:AddToggle("MovementFlightEnabled", {
-    Text = "Flight (WASD + Space/Ctrl)", Default = Config.Movement.FlightEnabled,
-    Callback = function(v) Config.Movement.FlightEnabled = v end,
-})
-MovementBox:AddSlider("MovementFlightSpeed", {
-    Text = "Flight Speed", Default = Config.Movement.FlightSpeed,
-    Min = 20, Max = 300, Rounding = 0, Compact = false,
-    Callback = function(v) Config.Movement.FlightSpeed = v end,
-})
-
-local WorldBox = Tabs.World:AddLeftGroupbox("World")
-WorldBox:AddToggle("WorldFullbright", {
-    Text = "Fullbright", Default = Config.World.Fullbright,
+resolvedCaches.FakeLagBox= resolvedCaches.Tabs.Misc:AddRightGroupbox("Fake Lag")
+resolvedCaches.FakeLagBox:AddToggle("FakeLagEnabled", {
+    Text = "Enable Fake Lag", Default = resolvedCaches.Config.FakeLag.Enabled,
     Callback = function(v)
-        Config.World.Fullbright = v
+        resolvedCaches.Config.FakeLag.Enabled = v
+        if not v then
+            resolvedCaches.fakeLagCleanup(resolvedCaches._fakeLagState, nil)
+        end
+        sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, v)
+    end,
+})
+resolvedCaches.FakeLagBox:AddDropdown("FakeLagMethod", {
+    Values = { "Server Desync", "Client Freeze" }, Default = 1,
+    Text = "Method",
+    Callback = function(v)
+        resolvedCaches.Config.FakeLag.Method = v
+        resolvedCaches.fakeLagCleanup(resolvedCaches._fakeLagState, nil)
+    end,
+})
+resolvedCaches.FakeLagBox:AddSlider("FakeLagIntensity", {
+    Text = "Intensity (frames)", Default = resolvedCaches.Config.FakeLag.Intensity,
+    Min = 2, Max = 30, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.FakeLag.Intensity = v end,
+})
+resolvedCaches.FakeLagBox:AddSlider("FakeLagReleaseFrames", {
+    Text = "Catch-up Frames", Default = resolvedCaches.Config.FakeLag.ReleaseFrames,
+    Min = 1, Max = 10, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.FakeLag.ReleaseFrames = v end,
+})
+resolvedCaches.FakeLagBox:AddToggle("FakeLagDesyncWallbang", {
+    Text = "Shoot Through Walls While Desynced", Default = resolvedCaches.Config.FakeLag.DesyncWallbang,
+    Callback = function(v) resolvedCaches.Config.FakeLag.DesyncWallbang = v end,
+})
+resolvedCaches.FakeLagBox:AddToggle("FakeLagShowStatus", {
+    Text = "Show Lag Status Panel", Default = resolvedCaches.Config.FakeLag.ShowStatus,
+    Callback = function(v)
+        resolvedCaches.Config.FakeLag.ShowStatus = v
+        sv({"LagStatusMethod","LagStatusState","LagStatusView","LagStatusShots"}, v)
+    end,
+})
+
+resolvedCaches.LagStatusBox= resolvedCaches.Tabs.Misc:AddRightGroupbox("Lag Status")
+resolvedCaches.lagMenuMethod = resolvedCaches.LagStatusBox:AddLabel("Method: Off")
+resolvedCaches.lagMenuState  = resolvedCaches.LagStatusBox:AddLabel("State: Off")
+resolvedCaches.lagMenuView   = resolvedCaches.LagStatusBox:AddLabel("You: normal  |  Server: normal")
+resolvedCaches.lagMenuShots  = resolvedCaches.LagStatusBox:AddLabel("Shots: normal")
+
+resolvedCaches.TargetInfoBox= resolvedCaches.Tabs.Misc:AddRightGroupbox("Target Info")
+resolvedCaches.TargetInfoBox:AddToggle("TargetInfoEnabled", {
+    Text = "Enable", Default = resolvedCaches.Config.TargetInfo.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.TargetInfo.Enabled = v
+        sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, v)
+    end,
+})
+resolvedCaches.TargetInfoBox:AddToggle("TargetInfoUseCombat", {
+    Text = "Follow Aimbot / Silent Aim", Default = resolvedCaches.Config.TargetInfo.UseCombatTarget,
+    Callback = function(v) resolvedCaches.Config.TargetInfo.UseCombatTarget = v end,
+})
+resolvedCaches.TargetInfoBox:AddToggle("TargetInfoShowDistance", {
+    Text = "Show Distance", Default = resolvedCaches.Config.TargetInfo.ShowDistance,
+    Callback = function(v) resolvedCaches.Config.TargetInfo.ShowDistance = v end,
+})
+resolvedCaches.TargetInfoBox:AddToggle("TargetInfoShowSource", {
+    Text = "Show Target Source", Default = resolvedCaches.Config.TargetInfo.ShowSource,
+    Callback = function(v) resolvedCaches.Config.TargetInfo.ShowSource = v end,
+})
+resolvedCaches.TargetInfoBox:AddToggle("TargetInfoShowTracer", {
+    Text = "Show Target Tracer", Default = resolvedCaches.Config.TargetInfo.ShowTracer,
+    Callback = function(v) resolvedCaches.Config.TargetInfo.ShowTracer = v end,
+})
+resolvedCaches.LabelRefs.TargetInfoTracerColor = resolvedCaches.TargetInfoBox:AddLabel("Tracer Color")
+resolvedCaches.LabelRefs.TargetInfoTracerColor:AddColorPicker("TargetInfoTracerColor", {
+    Default = resolvedCaches.Config.TargetInfo.TracerColor, Title = "Target Tracer Color",
+    Callback = function(v) resolvedCaches.Config.TargetInfo.TracerColor = v end,
+})
+resolvedCaches.TargetInfoBox:AddSlider("TargetInfoTracerRadius", {
+    Text = "Tracer Radius (no combat)", Default = resolvedCaches.Config.TargetInfo.TracerRadius,
+    Min = 50, Max = 1200, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.TargetInfo.TracerRadius = v end,
+})
+
+resolvedCaches.BypassBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Bypass")
+resolvedCaches.BypassBox:AddToggle("BypassAntiKick", {
+    Text = "Anti-Kick", Default = resolvedCaches.Config.Bypass.AntiKick,
+    Callback = function(v) resolvedCaches.Config.Bypass.AntiKick = v end,
+})
+resolvedCaches.BypassBox:AddToggle("BypassAdonisBlock", {
+    Text = "Block Adonis Remotes", Default = resolvedCaches.Config.Bypass.AdonisBlock,
+    Callback = function(v) resolvedCaches.Config.Bypass.AdonisBlock = v end,
+})
+resolvedCaches.BypassBox:AddToggle("BypassNamecallDetect", {
+    Text = "Namecall Detect Bypass", Default = resolvedCaches.Config.Bypass.NamecallDetect,
+    Callback = function(v)
+        resolvedCaches.Config.Bypass.NamecallDetect = v
+        if v then armDetectBypass() end
+    end,
+})
+resolvedCaches.BypassBox:AddToggle("BypassIndexDetect", {
+    Text = "Index Detect Bypass", Default = resolvedCaches.Config.Bypass.IndexDetect,
+    Callback = function(v)
+        resolvedCaches.Config.Bypass.IndexDetect = v
+        if v then armDetectBypass() end
+    end,
+})
+
+resolvedCaches.MovementBox= resolvedCaches.Tabs.Movement:AddLeftGroupbox("Movement")
+resolvedCaches.MovementBox:AddToggle("MovementSpeedEnabled", {
+    Text = "Speed Hack", Default = resolvedCaches.Config.Movement.SpeedEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Movement.SpeedEnabled = v
+        sv({"MovementSpeed"}, v)
+    end,
+})
+resolvedCaches.MovementBox:AddSlider("MovementSpeed", {
+    Text = "Walk Speed", Default = resolvedCaches.Config.Movement.Speed,
+    Min = 16, Max = 200, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Movement.Speed = v end,
+})
+resolvedCaches.MovementBox:AddToggle("MovementFlightEnabled", {
+    Text = "Flight", Default = resolvedCaches.Config.Movement.FlightEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Movement.FlightEnabled = v
+        sv({"MovementFlightSpeed"}, v)
+    end,
+})
+resolvedCaches.MovementBox:AddSlider("MovementFlightSpeed", {
+    Text = "Flight Speed", Default = resolvedCaches.Config.Movement.FlightSpeed,
+    Min = 20, Max = 300, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Movement.FlightSpeed = v end,
+})
+resolvedCaches.MovementBox:AddToggle("MovementJumpBoostEnabled", {
+    Text = "Jump Boost", Default = resolvedCaches.Config.Movement.JumpBoostEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Movement.JumpBoostEnabled = v
+        sv({"MovementJumpHeight"}, v)
+    end,
+})
+resolvedCaches.MovementBox:AddSlider("MovementJumpHeight", {
+    Text = "Jump Height", Default = resolvedCaches.Config.Movement.JumpHeight,
+    Min = 7, Max = 300, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Movement.JumpHeight = v end,
+})
+resolvedCaches.MovementBox:AddToggle("MovementNoclip", {
+    Text = "Noclip", Default = resolvedCaches.Config.Movement.NoclipEnabled,
+    Callback = function(v) resolvedCaches.Config.Movement.NoclipEnabled = v end,
+})
+
+resolvedCaches.MoveSploitBox= resolvedCaches.Tabs.Movement:AddRightGroupbox("MoveSploit")
+resolvedCaches.LabelRefs.MoveSploitKey = resolvedCaches.MoveSploitBox:AddLabel("Key")
+resolvedCaches.LabelRefs.MoveSploitKey:AddKeyPicker("MoveSploitKey", {
+    Default = "None", Mode = "Hold", Text = "MoveSploit Key",
+})
+
+resolvedCaches.WorldBox= resolvedCaches.Tabs.World:AddLeftGroupbox("World")
+resolvedCaches.WorldBox:AddToggle("WorldFullbright", {
+    Text = "Fullbright", Default = resolvedCaches.Config.World.Fullbright,
+    Callback = function(v)
+        resolvedCaches.Config.World.Fullbright = v
         if not v then restoreFullbright() end
     end,
 })
-WorldBox:AddSlider("WorldClockTime", {
-    Text = "Time of Day", Default = Config.World.ClockTime,
-    Min = 0, Max = 24, Rounding = 1, Compact = false,
-    Callback = function(v) Config.World.ClockTime = v end,
+resolvedCaches.WorldBox:AddSlider("WorldClockTime", {
+    Text = "Time of Day", Default = resolvedCaches.Config.World.ClockTime,
+    Min = 0, Max = 24, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.ClockTime = v end,
 })
-WorldBox:AddToggle("WorldNoFog", {
-    Text = "No Fog", Default = Config.World.NoFog,
+resolvedCaches.WorldBox:AddToggle("WorldNoFog", {
+    Text = "No Fog", Default = resolvedCaches.Config.World.NoFog,
     Callback = function(v)
-        Config.World.NoFog = v
+        resolvedCaches.Config.World.NoFog = v
         if not v then restoreFog() end
     end,
 })
-WorldBox:AddToggle("WorldNoAtmosphere", {
-    Text = "No Atmosphere", Default = Config.World.NoAtmosphere,
-    Callback = function(v) Config.World.NoAtmosphere = v end,
+resolvedCaches.WorldBox:AddToggle("WorldNoAtmosphere", {
+    Text = "No Atmosphere", Default = resolvedCaches.Config.World.NoAtmosphere,
+    Callback = function(v) resolvedCaches.Config.World.NoAtmosphere = v end,
+})
+resolvedCaches.WorldBox:AddToggle("WorldGlobalShadowsOff", {
+    Text = "No Shadows", Default = resolvedCaches.Config.World.GlobalShadowsOff,
+    Callback = function(v)
+        resolvedCaches.Config.World.GlobalShadowsOff = v
+        if not v then resolvedCaches.Lighting.GlobalShadows = resolvedCaches.originalLighting.GlobalShadows end
+    end,
+})
+resolvedCaches.WorldBox:AddToggle("WorldRemoveDecals", {
+    Text = "Remove Decals", Default = resolvedCaches.Config.World.RemoveDecals,
+    Callback = function(v)
+        resolvedCaches.Config.World.RemoveDecals = v
+        if v then removeDecals() else restoreDecals() end
+    end,
 })
 
-local AtmosphereBox = Tabs.World:AddRightGroupbox("Atmosphere")
-AtmosphereBox:AddToggle("AtmosphereEnabled", {
-    Text = "Enable Custom Atmosphere", Default = Config.World.AtmosphereEnabled,
+resolvedCaches.AtmosphereBox= resolvedCaches.Tabs.World:AddRightGroupbox("Atmosphere")
+resolvedCaches.AtmosphereBox:AddToggle("AtmosphereEnabled", {
+    Text = "Enable Custom Atmosphere", Default = resolvedCaches.Config.World.AtmosphereEnabled,
     Callback = function(v)
-        Config.World.AtmosphereEnabled = v
+        resolvedCaches.Config.World.AtmosphereEnabled = v
         if not v then
-            local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+            local atm = resolvedCaches.Lighting:FindFirstChildOfClass("Atmosphere")
             if atm then
-                if originalAtmosphereProps then
-                    atm.Density = originalAtmosphereProps.Density
-                    atm.Haze = originalAtmosphereProps.Haze
-                    atm.Glare = originalAtmosphereProps.Glare
-                    atm.Color = originalAtmosphereProps.Color
-                    atm.Decay = originalAtmosphereProps.Decay
+                if resolvedCaches.originalAtmosphereProps then
+                    atm.Density = resolvedCaches.originalAtmosphereProps.Density
+                    atm.Haze = resolvedCaches.originalAtmosphereProps.Haze
+                    atm.Glare = resolvedCaches.originalAtmosphereProps.Glare
+                    atm.Color = resolvedCaches.originalAtmosphereProps.Color
+                    atm.Decay = resolvedCaches.originalAtmosphereProps.Decay
                 else
                     atm:Destroy()
                 end
             end
         end
+        sv({"AtmosphereDensity","AtmosphereHaze","AtmosphereGlare"}, v)
+        sr({"AtmosphereColor"}, v)
     end,
 })
-AtmosphereBox:AddSlider("AtmosphereDensity", {
-    Text = "Density", Default = Config.World.AtmosphereDensity,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.World.AtmosphereDensity = v end,
+resolvedCaches.AtmosphereBox:AddSlider("AtmosphereDensity", {
+    Text = "Density", Default = resolvedCaches.Config.World.AtmosphereDensity,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.AtmosphereDensity = v end,
 })
-AtmosphereBox:AddSlider("AtmosphereHaze", {
-    Text = "Haze", Default = Config.World.AtmosphereHaze,
-    Min = 0, Max = 10, Rounding = 1, Compact = false,
-    Callback = function(v) Config.World.AtmosphereHaze = v end,
+resolvedCaches.AtmosphereBox:AddSlider("AtmosphereHaze", {
+    Text = "Haze", Default = resolvedCaches.Config.World.AtmosphereHaze,
+    Min = 0, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.AtmosphereHaze = v end,
 })
-AtmosphereBox:AddSlider("AtmosphereGlare", {
-    Text = "Glare", Default = Config.World.AtmosphereGlare,
-    Min = 0, Max = 1, Rounding = 2, Compact = false,
-    Callback = function(v) Config.World.AtmosphereGlare = v end,
+resolvedCaches.AtmosphereBox:AddSlider("AtmosphereGlare", {
+    Text = "Glare", Default = resolvedCaches.Config.World.AtmosphereGlare,
+    Min = 0, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.AtmosphereGlare = v end,
 })
-AtmosphereBox:AddLabel("Atmosphere Color"):AddColorPicker("AtmosphereColor", {
-    Default = Config.World.AtmosphereColor, Title = "Atmosphere Color",
-    Callback = function(v) Config.World.AtmosphereColor = v end,
+resolvedCaches.LabelRefs.AtmosphereColor = resolvedCaches.AtmosphereBox:AddLabel("Atmosphere Color")
+resolvedCaches.LabelRefs.AtmosphereColor:AddColorPicker("AtmosphereColor", {
+    Default = resolvedCaches.Config.World.AtmosphereColor, Title = "Atmosphere Color",
+    Callback = function(v) resolvedCaches.Config.World.AtmosphereColor = v end,
 })
 
-local FogBox = Tabs.World:AddLeftGroupbox("Fog Changer")
-FogBox:AddToggle("FogEnabled", {
-    Text = "Enable Custom Fog", Default = Config.World.FogEnabled,
+resolvedCaches.FogBox= resolvedCaches.Tabs.World:AddLeftGroupbox("Fog Changer")
+resolvedCaches.FogBox:AddToggle("FogEnabled", {
+    Text = "Enable Custom Fog", Default = resolvedCaches.Config.World.FogEnabled,
     Callback = function(v)
-        Config.World.FogEnabled = v
+        resolvedCaches.Config.World.FogEnabled = v
         if not v then restoreFog() end
+        sv({"FogStart","FogEnd"}, v)
+        sr({"FogColor"}, v)
     end,
 })
-FogBox:AddLabel("Fog Color"):AddColorPicker("FogColor", {
-    Default = Config.World.FogColor, Title = "Fog Color",
-    Callback = function(v) Config.World.FogColor = v end,
+resolvedCaches.LabelRefs.FogColor = resolvedCaches.FogBox:AddLabel("Fog Color")
+resolvedCaches.LabelRefs.FogColor:AddColorPicker("FogColor", {
+    Default = resolvedCaches.Config.World.FogColor, Title = "Fog Color",
+    Callback = function(v) resolvedCaches.Config.World.FogColor = v end,
 })
-FogBox:AddSlider("FogStart", {
-    Text = "Fog Start", Default = Config.World.FogStart,
-    Min = 0, Max = 2000, Rounding = 0, Compact = false,
-    Callback = function(v) Config.World.FogStart = v end,
+resolvedCaches.FogBox:AddSlider("FogStart", {
+    Text = "Fog Start", Default = resolvedCaches.Config.World.FogStart,
+    Min = 0, Max = 2000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.FogStart = v end,
 })
-FogBox:AddSlider("FogEnd", {
-    Text = "Fog End", Default = Config.World.FogEnd,
-    Min = 10, Max = 5000, Rounding = 0, Compact = false,
-    Callback = function(v) Config.World.FogEnd = v end,
+resolvedCaches.FogBox:AddSlider("FogEnd", {
+    Text = "Fog End", Default = resolvedCaches.Config.World.FogEnd,
+    Min = 10, Max = 5000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.FogEnd = v end,
 })
 
-local SkyBox = Tabs.World:AddRightGroupbox("Sky")
-SkyBox:AddToggle("SkyEnabled", {
-    Text = "Enable Custom Sky", Default = Config.World.SkyEnabled,
+resolvedCaches.SkyBox= resolvedCaches.Tabs.World:AddRightGroupbox("Sky")
+resolvedCaches.SkyBox:AddToggle("SkyEnabled", {
+    Text = "Enable Custom Sky", Default = resolvedCaches.Config.World.SkyEnabled,
     Callback = function(v)
-        Config.World.SkyEnabled = v
+        resolvedCaches.Config.World.SkyEnabled = v
         applyCustomSky()
+        sv({"SkyPreset","SkyCustomId"}, v)
     end,
 })
-SkyBox:AddDropdown("SkyPreset", {
+resolvedCaches.SkyBox:AddDropdown("SkyPreset", {
     Values = { "Custom", "Sunset", "Night", "Space", "Winter", "ClassicRobloxSky", "GhostlyNight", "GalaxySkybox", "HDSpace", "NightAlt", "SunsetAlt" }, Default = 1,
     Text = "Sky Preset",
     Callback = function(v)
-        Config.World.SkyPreset = v
+        resolvedCaches.Config.World.SkyPreset = v
         if v ~= "Custom" then
-            Config.World.SkyCustomId = SKY_PRESETS[v]
-            if Options.SkyCustomId then Options.SkyCustomId:SetValue(SKY_PRESETS[v]) end
+            resolvedCaches.Config.World.SkyCustomId = resolvedCaches.SKY_PRESETS[v]
+            if Options.SkyCustomId then Options.SkyCustomId:SetValue(resolvedCaches.SKY_PRESETS[v]) end
         end
         applyCustomSky()
     end,
 })
-SkyBox:AddInput("SkyCustomId", {
-    Text = "Custom Sky Asset Id", Default = Config.World.SkyCustomId,
+resolvedCaches.SkyBox:AddInput("SkyCustomId", {
+    Text = "Custom Sky Asset Id", Default = resolvedCaches.Config.World.SkyCustomId,
     Numeric = true,
     Callback = function(v)
-        Config.World.SkyCustomId = v
-        Config.World.SkyPreset = "Custom"
+        resolvedCaches.Config.World.SkyCustomId = v
+        resolvedCaches.Config.World.SkyPreset = "Custom"
         applyCustomSky()
     end,
 })
 
-local MenuBox = Tabs.Config:AddLeftGroupbox("Menu")
-MenuBox:AddButton({
+resolvedCaches.LightingBox= resolvedCaches.Tabs.World:AddLeftGroupbox("Lighting")
+resolvedCaches.LightingBox:AddToggle("WorldBrightnessEnabled", {
+    Text = "Custom Brightness", Default = resolvedCaches.Config.World.BrightnessEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.World.BrightnessEnabled = v
+        if not v then resolvedCaches.Lighting.Brightness = resolvedCaches.originalLighting.Brightness end
+        sv({"WorldBrightness"}, v)
+    end,
+})
+resolvedCaches.LightingBox:AddSlider("WorldBrightness", {
+    Text = "Brightness", Default = resolvedCaches.Config.World.BrightnessValue,
+    Min = 0, Max = 10, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.BrightnessValue = v end,
+})
+resolvedCaches.LightingBox:AddToggle("WorldAmbientEnabled", {
+    Text = "Custom Ambient", Default = resolvedCaches.Config.World.AmbientEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.World.AmbientEnabled = v
+        if not v then
+            resolvedCaches.Lighting.Ambient = resolvedCaches.originalLighting.Ambient
+            resolvedCaches.Lighting.OutdoorAmbient = resolvedCaches.originalLighting.OutdoorAmbient
+        end
+        sr({"WorldAmbientColor"}, v)
+    end,
+})
+resolvedCaches.LabelRefs.WorldAmbientColor = resolvedCaches.LightingBox:AddLabel("Ambient Color")
+resolvedCaches.LabelRefs.WorldAmbientColor:AddColorPicker("WorldAmbientColor", {
+    Default = resolvedCaches.Config.World.AmbientColor, Title = "Ambient Color",
+    Callback = function(v) resolvedCaches.Config.World.AmbientColor = v end,
+})
+
+resolvedCaches.PhysicsBox= resolvedCaches.Tabs.World:AddRightGroupbox("Physics")
+resolvedCaches.PhysicsBox:AddToggle("WorldGravityEnabled", {
+    Text = "Custom Gravity", Default = resolvedCaches.Config.World.GravityEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.World.GravityEnabled = v
+        if not v then workspace.Gravity = resolvedCaches.originalGravity end
+        sv({"WorldGravity"}, v)
+    end,
+})
+resolvedCaches.PhysicsBox:AddSlider("WorldGravity", {
+    Text = "Gravity", Default = resolvedCaches.Config.World.GravityValue,
+    Min = 0, Max = 500, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.World.GravityValue = v end,
+})
+
+resolvedCaches.GameInfoBox= resolvedCaches.Tabs.Config:AddLeftGroupbox("Game Info")
+resolvedCaches.detectedGameLabel = resolvedCaches.GameInfoBox:AddLabel("Game: " .. resolvedCaches.detectedGame)
+resolvedCaches.GameInfoBox:AddLabel("PlaceId: " .. tostring(game.PlaceId))
+
+resolvedCaches.MenuBox= resolvedCaches.Tabs.Config:AddLeftGroupbox("Menu")
+resolvedCaches.MenuBox:AddButton({
     Text = "Unload",
     Func = function() getgenv().BrutalPvP_Unload() end,
 })
-
-local AutoLoadBox = Tabs.Config:AddRightGroupbox("Auto Load")
-AutoLoadBox:AddToggle("SettingsAutoLoad", {
-    Text = "Auto Load on Teleport", Default = Config.Settings.AutoLoadEnabled,
-    Callback = function(v) Config.Settings.AutoLoadEnabled = v; armTeleportReinject() end,
+resolvedCaches.MenuBox:AddButton({
+    Text = "Delete Saved Config",
+    Func = function()
+        local deleted = false
+        pcall(function()
+            local folder = resolvedCaches.SaveManager.Folder .. "/settings"
+            local ptrFile = folder .. "/autoload"
+            if isfile and isfile(ptrFile) then
+                local cfgName = readfile(ptrFile)
+                local cfgFile = folder .. "/" .. cfgName .. ".json"
+                if isfile(cfgFile) then delfile(cfgFile) end
+                delfile(ptrFile)
+                deleted = true
+            end
+        end)
+        resolvedCaches.Library:Notify(deleted and "Config deleted ï¿½ defaults load next inject." or "No saved config found.", 4)
+    end,
 })
-AutoLoadBox:AddInput("SettingsAutoLoadPath", {
-    Text = "Script File Path", Default = Config.Settings.AutoLoadPath,
-    Callback = function(v) Config.Settings.AutoLoadPath = v; armTeleportReinject() end,
+-- Linoria uses Library.ToggleKeybind to decide which key opens/closes the
+-- menu; otherwise it falls back to RightControl / RightShift.
+resolvedCaches.LabelRefs.MenuToggleKey = resolvedCaches.MenuBox:AddLabel("Menu Toggle Key")
+resolvedCaches.LabelRefs.MenuToggleKey:AddKeyPicker("MenuToggleKey", {
+    Default = resolvedCaches.Config.Settings.MenuToggleKey,
+    Text = "Menu Key",
+    Modes = { "Always" }, Mode = "Always",
+    Callback = function(v)
+        resolvedCaches.Config.Settings.MenuToggleKey = v
+        resolvedCaches.Library.ToggleKeybind = Options.MenuToggleKey
+    end,
+})
+resolvedCaches.Library.ToggleKeybind = Options.MenuToggleKey
+
+resolvedCaches.AutoLoadBox= resolvedCaches.Tabs.Config:AddRightGroupbox("Auto Load")
+resolvedCaches.AutoLoadBox:AddToggle("SettingsAutoLoad", {
+    Text = "Auto Load", Default = resolvedCaches.Config.Settings.AutoLoadEnabled,
+    Callback = function(v)
+        resolvedCaches.Config.Settings.AutoLoadEnabled = v
+        sv({"SettingsAutoLoadInstant","SettingsAutoLoadPath"}, v)
+        armTeleportReinject()
+    end,
+})
+resolvedCaches.AutoLoadBox:AddToggle("SettingsAutoLoadInstant", {
+    Text = "Instant Game Change", Default = resolvedCaches.Config.Settings.AutoLoadInstant,
+    Callback = function(v)
+        resolvedCaches.Config.Settings.AutoLoadInstant = v
+        if v then armTeleportReinject() end
+    end,
+})
+resolvedCaches.AutoLoadBox:AddInput("SettingsAutoLoadPath", {
+    Text = "Script Filename", Default = resolvedCaches.Config.Settings.AutoLoadPath,
+    Callback = function(v) resolvedCaches.Config.Settings.AutoLoadPath = v; armTeleportReinject() end,
+})
+resolvedCaches.AutoLoadBox:AddButton({
+    Text = "Re-Arm Auto Load Now",
+    Func = function() armTeleportReinject() end,
 })
 
-SaveManager:SetLibrary(Library)
-ThemeManager:SetLibrary(Library)
-SaveManager:IgnoreThemeSettings()
-SaveManager:SetFolder("BrutalPvP")
-ThemeManager:SetFolder("BrutalPvP")
-SaveManager:BuildConfigSection(Tabs.Config)
+resolvedCaches.SaveManager:SetLibrary(resolvedCaches.Library)
+resolvedCaches.ThemeManager:SetLibrary(resolvedCaches.Library)
+resolvedCaches.SaveManager:IgnoreThemeSettings()
+resolvedCaches.SaveManager:SetFolder("BrutalPvP")
+resolvedCaches.ThemeManager:SetFolder("BrutalPvP")
+resolvedCaches.SaveManager:BuildConfigSection(resolvedCaches.Tabs.Config)
 
-ThemeManager.BuiltInThemes["Black & White"] = { 9, {
+resolvedCaches.ThemeManager.BuiltInThemes["Black & White"] = { 9, {
     FontColor       = "ffffff",
     MainColor       = "0d0d0d",
     AccentColor     = "e6e6e6",
@@ -3844,33 +6010,86 @@ ThemeManager.BuiltInThemes["Black & White"] = { 9, {
     OutlineColor    = "2e2e2e",
 } }
 
-ThemeManager:ApplyToTab(Tabs.Config)
+resolvedCaches.ThemeManager:ApplyToTab(resolvedCaches.Tabs.Config)
 
 pcall(function() Options.ThemeManager_ThemeList:SetValue("Black & White") end)
 
-SaveManager:LoadAutoloadConfig()
+resolvedCaches.SaveManager:LoadAutoloadConfig()
 
 if isfile and isfile(teleportSnapshotPath()) then
-    pcall(function() SaveManager:Load(TELEPORT_SNAPSHOT_NAME) end)
+    pcall(function() resolvedCaches.SaveManager:Load("_TeleportSnapshot") end)
     pcall(function() delfile(teleportSnapshotPath()) end)
 end
 
-Library:SetWatermarkVisibility(false)
+task.defer(function()
+    sv({"ESPBoxStyle","ESPSkeleton","ESPChinaHat","ESPTracers","ESPTracerPosition","ESPName","ESPHealth","ESPHealthBar","ESPDistance","ESPTeamCheck","ESPMaxDistance"}, resolvedCaches.Config.ESP.Enabled)
+    sr({"ESPSkeletonColor","ESPChinaHatColor","ESPTracerColor","ESPBoxColor","ESPNameColor","ESPHealthColor"}, resolvedCaches.Config.ESP.Enabled)
+    sv({"ESPHitSoundName","ESPHitSoundVolume"}, resolvedCaches.Config.ESP.HitSoundEnabled)
+    sv({"ESPHitFXPreset","ESPHitFXCustomId","ESPHitFXDuration","ESPHitFXEmitCount"}, resolvedCaches.Config.ESP.HitFXEnabled)
+    sv({"ESPHitChamsFillTransparency","ESPHitChamsDuration"}, resolvedCaches.Config.ESP.HitChamsEnabled)
+    sr({"ESPHitChamsColor","ESPHitChamsOutlineColor"}, resolvedCaches.Config.ESP.HitChamsEnabled)
+    sv({"ESPKillAuraPreset","ESPKillAuraCustomId","ESPKillAuraDuration","ESPKillAuraEmitCount"}, resolvedCaches.Config.ESP.KillAuraEnabled)
+    sv({"ChamsThroughWalls","ChamsStyle","ChamsMaterial","ChamsTexturePreset","ChamsTextureId","ChamsFillTransparency","ChamsOutlineTransparency","ChamsSelfEnabled","ChamsGunEnabled"}, resolvedCaches.Config.Chams.Enabled)
+    sr({"ChamsFillColor","ChamsOutlineColor"}, resolvedCaches.Config.Chams.Enabled)
+    local selfOn = resolvedCaches.Config.Chams.Enabled and resolvedCaches.Config.Chams.SelfEnabled
+    sv({"ChamsSelfFillTransparency","ChamsSelfOutlineTransparency"}, selfOn)
+    sr({"ChamsSelfColor","ChamsSelfOutlineColor"}, selfOn)
+    local gunOn = resolvedCaches.Config.Chams.Enabled and resolvedCaches.Config.Chams.GunEnabled
+    sv({"ChamsGunFillTransparency","ChamsGunMaterialEnabled"}, gunOn)
+    sr({"ChamsGunColor","ChamsGunOutlineColor"}, gunOn)
+    sv({"CrosshairLength","CrosshairThickness","CrosshairGap","CrosshairShowLabel","CrosshairFollowMouse","CrosshairLockOnTarget","CrosshairLockTargetPart","CrosshairLockRadius","CrosshairSpinEnabled"}, resolvedCaches.Config.Crosshair.Enabled)
+    sr({"CrosshairColor"}, resolvedCaches.Config.Crosshair.Enabled)
+    sv({"CrosshairSpinSpeed"}, resolvedCaches.Config.Crosshair.Enabled and resolvedCaches.Config.Crosshair.SpinEnabled)
+    sv({"CameraFOV"}, resolvedCaches.Config.Camera.FOVEnabled)
+    sv({"ARX","ARY"}, resolvedCaches.Config.CameraStretch.Enabled)
+    sv({"AuraPreset","AuraCustomId","AuraSubPart","AuraScale"}, resolvedCaches.Config.Aura.Enabled)
+    sv({"VisualsTrailLifetime","VisualsTrailWidth"}, resolvedCaches.Config.Visuals.TrailEnabled)
+    sr({"VisualsTrailColor"}, resolvedCaches.Config.Visuals.TrailEnabled)
+    sv({"VisualsFootTrailLifetime","VisualsFootTrailWidth"}, resolvedCaches.Config.Visuals.FootTrailsEnabled)
+    sr({"VisualsFootTrailColor"}, resolvedCaches.Config.Visuals.FootTrailsEnabled)
+    sv({"VisualsOrbitTextCount","VisualsOrbitTextBrightness","VisualsOrbitTextRadius","VisualsOrbitTextSpeed","VisualsOrbitTextHeight"}, resolvedCaches.Config.Visuals.OrbitTextEnabled)
+    sr({"VisualsOrbitTextColor"}, resolvedCaches.Config.Visuals.OrbitTextEnabled)
+    sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
+    sr({"AimbotKey","AimbotCircleColor"}, resolvedCaches.Config.Aimbot.Enabled)
+    sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
+    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
+    sr({"SilentKey","SilentCircleColor"}, resolvedCaches.Config.SilentAim.Enabled)
+    sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, resolvedCaches.Config.TargetInfo.Enabled)
+    sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, resolvedCaches.Config.FakeLag.Enabled)
+    sv({"LagStatusMethod","LagStatusState","LagStatusView","LagStatusShots"}, resolvedCaches.Config.FakeLag.ShowStatus)
+    sv({"MovementSpeed"}, resolvedCaches.Config.Movement.SpeedEnabled)
+    sv({"MovementFlightSpeed"}, resolvedCaches.Config.Movement.FlightEnabled)
+    sv({"MovementJumpHeight"}, resolvedCaches.Config.Movement.JumpBoostEnabled)
+    sv({"AtmosphereDensity","AtmosphereHaze","AtmosphereGlare"}, resolvedCaches.Config.World.AtmosphereEnabled)
+    sr({"AtmosphereColor"}, resolvedCaches.Config.World.AtmosphereEnabled)
+    sv({"FogStart","FogEnd"}, resolvedCaches.Config.World.FogEnabled)
+    sr({"FogColor"}, resolvedCaches.Config.World.FogEnabled)
+    sv({"SkyPreset","SkyCustomId"}, resolvedCaches.Config.World.SkyEnabled)
+    sv({"WorldBrightness"}, resolvedCaches.Config.World.BrightnessEnabled)
+    sr({"WorldAmbientColor"}, resolvedCaches.Config.World.AmbientEnabled)
+    sv({"WorldGravity"}, resolvedCaches.Config.World.GravityEnabled)
+    sv({"EmoteId","EmoteLoop","EmoteSpeed"}, resolvedCaches.Config.Emote.Enabled)
+    sv({"SettingsAutoLoadInstant","SettingsAutoLoadPath"}, resolvedCaches.Config.Settings.AutoLoadEnabled)
+    armTeleportReinject()
+end)
 
-local mobileGui
-if isMobile then
+resolvedCaches.Library:SetWatermarkVisibility(false)
+
+resolvedCaches.mobileGui = nil
+if resolvedCaches.isMobile then
     pcall(function()
-        mobileGui = Instance.new("ScreenGui")
-        mobileGui.Name = "BrutalPvP_MobileUI"
-        mobileGui.ResetOnSpawn = false
-        mobileGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-        mobileGui.Parent = game:GetService("CoreGui")
+        resolvedCaches.mobileGui = Instance.new("ScreenGui")
+        resolvedCaches.mobileGui.Name = "BrutalPvP_MobileUI"
+        resolvedCaches.mobileGui.ResetOnSpawn = false
+        resolvedCaches.mobileGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        resolvedCaches.mobileGui.Parent = game:GetService("CoreGui")
 
         local vp = workspace.CurrentCamera.ViewportSize
 
         local btn = Instance.new("TextButton")
         btn.Size = UDim2.new(0, 56, 0, 56)
-        btn.Position = UDim2.new(0, 12, 0, vp.Y / 2 - 28)
+        -- Bottom-left keeps the toggle clear of the top-anchored menu.
+        btn.Position = UDim2.new(0, 12, 0, vp.Y - 70)
         btn.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
         btn.BackgroundTransparency = 0.15
         btn.BorderSizePixel = 0
@@ -3879,7 +6098,7 @@ if isMobile then
         btn.Font = Enum.Font.GothamBold
         btn.TextSize = 11
         btn.AutoButtonColor = false
-        btn.Parent = mobileGui
+        btn.Parent = resolvedCaches.mobileGui
 
         local corner = Instance.new("UICorner")
         corner.CornerRadius = UDim.new(0, 10)
@@ -3890,35 +6109,60 @@ if isMobile then
         stroke.Thickness = 1
         stroke.Parent = btn
 
-        local dragging = false
-        local dragStartTouch, dragStartPos
+        -- Linoria exposes Toggle(), not ToggleUI(). The old button called a
+        -- method that doesn't exist, so it never opened the menu.
+        local function toggleMenu()
+            local now = tick()
+            if now - (resolvedCaches._lastMobileToggle or 0) < 0.25 then return end
+            resolvedCaches._lastMobileToggle = now
+            pcall(function()
+                if type(resolvedCaches.Library.Toggle) == "function" then
+                    resolvedCaches.Library:Toggle()
+                elseif type(resolvedCaches.Library.ToggleUI) == "function" then
+                    resolvedCaches.Library:ToggleUI()
+                end
+            end)
+        end
 
-        btn.TouchLongPress:Connect(function(touches, state)
-            if state == Enum.UserInputState.Begin then
-                dragging = true
-                dragStartTouch = touches[1].Position
-                dragStartPos = btn.Position
-            elseif state == Enum.UserInputState.End then
-                dragging = false
-            end
+        local dragging = false
+        local moved = false
+        local activeInput = nil
+        local startPoint, startPos
+
+        btn.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.Touch
+                and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            activeInput = input
+            dragging = true
+            moved = false
+            startPoint = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = btn.Position
         end)
 
-        UserInputService.TouchMoved:Connect(function(touch)
-            if dragging then
+        btn.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input ~= activeInput and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            local point = Vector2.new(input.Position.X, input.Position.Y)
+            if (point - startPoint).Magnitude > 8 then moved = true end
+            if moved then
                 local vp2 = workspace.CurrentCamera.ViewportSize
-                local delta = touch.Position - dragStartTouch
                 btn.Position = UDim2.new(
-                    0, math.clamp(dragStartPos.X.Offset + delta.X, 0, vp2.X - 56),
-                    0, math.clamp(dragStartPos.Y.Offset + delta.Y, 0, vp2.Y - 56)
+                    0, math.clamp(startPos.X.Offset + (point.X - startPoint.X), 0, vp2.X - 56),
+                    0, math.clamp(startPos.Y.Offset + (point.Y - startPoint.Y), 0, vp2.Y - 56)
                 )
             end
         end)
 
-        btn.MouseButton1Click:Connect(function()
-            if not dragging then
-                pcall(function() Library:ToggleUI() end)
-            end
+        btn.InputEnded:Connect(function(input)
+            if input ~= activeInput then return end
+            activeInput = nil
+            dragging = false
+            if not moved then toggleMenu() end
         end)
+
+        -- Fallbacks for executors that fire click/tap instead of InputEnded.
+        btn.MouseButton1Click:Connect(toggleMenu)
+        if btn.TouchTap then btn.TouchTap:Connect(toggleMenu) end
     end)
 end
 
@@ -3927,141 +6171,139 @@ armTeleportReinject()
 setupFovCircle()
 setupCrosshair()
 
-local ANTIAIM_STEP_NAME = "BrutalPvP_AntiAim"
+resolvedCaches.ANTIAIM_STEP_NAME= "BrutalPvP_AntiAim"
 
-local safeStepWarnedAt = {}
+resolvedCaches.safeStepWarnedAt= {}
 local function safeStep(name, fn)
     local ok, err = pcall(fn)
     if not ok then
         local now = tick()
-        if now - (safeStepWarnedAt[name] or 0) >= 2 then
-            safeStepWarnedAt[name] = now
-            warn("[BrutalPvP] " .. name .. "() errored this frame (further repeats suppressed for 2s): " .. tostring(err))
+        if now - (resolvedCaches.safeStepWarnedAt[name] or 0) >= 2 then
+            resolvedCaches.safeStepWarnedAt[name] = now
         end
     end
 end
 
-local function updateAutoShoot()
-    if not (Config.SilentAim.AutoShoot and Config.SilentAim.Enabled) then return end
-    if Library and Library.Toggled then return end
-
-    local mouseCenter = Vector2.new(LocalMouse.X, LocalMouse.Y)
-    local _, pos, part = pickOrKeepTarget(
-        autoShootState, Config.SilentAim.FOV, Config.SilentAim.TargetPart,
-        Config.SilentAim.StickyAim, true, mouseCenter
-    )
-
-    if not pos then return end
-
-    local now = tick()
-    if now - autoShootLastFire < 0.1 then return end
-    autoShootLastFire = now
-
-    silentLockPos  = pos
-    silentLockPart = part
-    fireHeld       = true
-
-    local char = LocalPlayer.Character
-    local tool = char and char:FindFirstChildOfClass("Tool")
-    if tool then
-        pcall(function() tool:Activate() end)
-    end
-end
-
-local _renderFrame = 0
-local mainRenderConn = RunService.RenderStepped:Connect(function()
-    _renderFrame = _renderFrame + 1
-    Camera = workspace.CurrentCamera
+resolvedCaches._renderFrame= 0
+resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(function()
+    resolvedCaches._renderFrame = resolvedCaches._renderFrame + 1
+    resolvedCaches.Camera = workspace.CurrentCamera
+    resolvedCaches.rigLookWanted = false
 
     safeStep("updateHeldKeys", updateHeldKeys)
     safeStep("updateCameraFOV", updateCameraFOV)
     safeStep("updateAimbot", updateAimbot)
     safeStep("updateSilentAim", updateSilentAim)
-    safeStep("updateAutoShoot", updateAutoShoot)
+    -- Neither Look At Target wanted the rig this frame: give AutoRotate back.
+    if not resolvedCaches.rigLookWanted then restoreAutoRotate() end
     safeStep("updateFlight", updateFlight)
+    safeStep("updateJumpBoost", updateJumpBoost)
+    safeStep("updateNoclip", updateNoclip)
+    safeStep("updateMoveSploit", updateMoveSploit)
+    safeStep("updateFakeLag", updateFakeLag)
     safeStep("updateCameraStretch", updateCameraStretch)
 
-    if _renderFrame % 2 == 0 then
+    if resolvedCaches._renderFrame % 2 == 0 then
         safeStep("updateESP", updateESP)
         safeStep("updateHitConfirm", updateHitConfirm)
         safeStep("updateHitNumbers", updateHitNumbers)
-        safeStep("updateChams", updateChams)
         safeStep("updateFovCircle", updateFovCircle)
         safeStep("updateSilentFovCircle", updateSilentFovCircle)
         safeStep("updateTargetTracer", updateTargetTracer)
         safeStep("updateCrosshair", updateCrosshair)
-        safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
         safeStep("updateOrbitText", updateOrbitText)
         safeStep("updateSpeed", updateSpeed)
         safeStep("updateTrails", updateTrails)
     end
 
-    if _renderFrame % 4 == 0 then
+    if resolvedCaches._renderFrame % 4 == 0 then
         safeStep("updateAuraFollow", updateAuraFollow)
+        -- Chams and the target-info panel are the heaviest GUI-side updates
+        -- (descendant scans + material writes + thumbnail reads). 15 Hz is
+        -- plenty here and cuts the menu/feature overhead substantially.
+        safeStep("updateChams", updateChams)
+        safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
         safeStep("updateWorld", updateWorld)
         safeStep("updateEmote", updateEmote)
         safeStep("updateTeleportSnapshot", updateTeleportSnapshot)
+        safeStep("checkAutoLoadGameChange", resolvedCaches.checkAutoLoadGameChange)
     end
 end)
 
-RunService:BindToRenderStep(ANTIAIM_STEP_NAME, Enum.RenderPriority.Character.Value, function()
+resolvedCaches.RunService:BindToRenderStep(resolvedCaches.ANTIAIM_STEP_NAME, Enum.RenderPriority.Character.Value, function()
     safeStep("updateAntiAim", updateAntiAim)
 end)
 
 attachAura()
 
+-- Set fireHeld briefly on mouse click so manual shots redirect without needing SilentKey held
+resolvedCaches.LocalMouse.Button1Down:Connect(function()
+    if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos then
+        resolvedCaches.fireHeld = true
+        task.delay(0.25, function()
+            local fireOpt = Options and Options.SilentKey
+            if not (fireOpt and fireOpt:GetState()) then
+                resolvedCaches.fireHeld = false
+            end
+        end)
+    end
+end)
+
 local function Unload()
-    for _, set in pairs(espCache) do destroyDrawingSet(set) end
-    espCache = {}
-    pcall(function() if TI.frame then TI.frame:Destroy() end end)
-    for _, fx in ipairs(hitNumberState.active) do pcall(function() fx.label:Remove() end) end
-    for _, label in ipairs(hitNumberState.pool) do pcall(function() label:Remove() end) end
-    hitNumberState.active, hitNumberState.pool = {}, {}
-    destroyTrailSet(trailState.main)
-    destroyTrailSet(trailState.feet)
+    for _, set in pairs(resolvedCaches.espCache) do resolvedCaches.destroyDrawingSet(set) end
+    resolvedCaches.espCache = {}
+    pcall(function() if resolvedCaches.TI.frame then resolvedCaches.TI.frame:Destroy() end end)
+    for _, fx in ipairs(resolvedCaches.hitNumberState.active) do pcall(function() fx.label:Remove() end) end
+    for _, label in ipairs(resolvedCaches.hitNumberState.pool) do pcall(function() label:Remove() end) end
+    resolvedCaches.hitNumberState.active, resolvedCaches.hitNumberState.pool = {}, {}
+    destroyTrailSet(resolvedCaches.trailState.main)
+    destroyTrailSet(resolvedCaches.trailState.feet)
     destroyOrbitText()
-    pcall(function() selfCosmeticsCharConn:Disconnect() end)
-    if selfCosmetics.charKey and selfCosmetics.desc then
-        local char = LocalPlayer.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if hum and char == selfCosmetics.charKey then
-            pcall(function() hum:ApplyDescription(selfCosmetics.desc) end)
-        end
-    end
-    for plr in pairs(champCache) do clearChamsFor(plr) end
+    pcall(function() resolvedCaches.selfCosmeticsCharConn:Disconnect() end)
+    resolvedCaches.restoreSelfCosmetics()
+    for plr in pairs(resolvedCaches.champCache) do clearChamsFor(plr) end
     clearSelfChams()
-    pcall(function() chamsFolder:Destroy() end)
-    pcall(function() chamsPlayerAddedConn:Disconnect() end)
-    pcall(function() selfCharAddedConn:Disconnect() end)
-    for _, conn in pairs(chamsCharConns) do pcall(function() conn:Disconnect() end) end
+    pcall(function() resolvedCaches.chamsFolder:Destroy() end)
+    pcall(function() resolvedCaches.chamsPlayerAddedConn:Disconnect() end)
+    pcall(function() resolvedCaches.selfCharAddedConn:Disconnect() end)
+    for _, conn in pairs(resolvedCaches.chamsCharConns) do pcall(function() conn:Disconnect() end) end
     detachAura()
-    pcall(function() auraCharConn:Disconnect() end)
-    Camera.FieldOfView = originalFOV
-    Config.SilentAim.Enabled = false
-    if oldMouseIndex then
-        pcall(function() hookmetamethod(LocalMouse, "__index", oldMouseIndex) end)
+    pcall(function() resolvedCaches.auraCharConn:Disconnect() end)
+    resolvedCaches.Camera.FieldOfView = resolvedCaches.originalFOV
+    resolvedCaches.Config.SilentAim.Enabled = false
+    restoreAutoRotate()
+    if resolvedCaches.oldMouseIndex then
+        pcall(function() hookmetamethod(resolvedCaches.LocalMouse, "__index", resolvedCaches.oldMouseIndex) end)
     end
-    if oldNamecall then
-        pcall(function() hookmetamethod(game, "__namecall", oldNamecall) end)
+    if resolvedCaches.Namecall then
+        pcall(function() hookmetamethod(game, "__namecall", resolvedCaches.Namecall) end)
     end
-    Config.Movement.FlightEnabled = false
+    if resolvedCaches.rawgetHookOld then
+        pcall(function() hookfunction(rawget, resolvedCaches.rawgetHookOld) end)
+    end
+    resolvedCaches.Config.FakeLag.Enabled = false
+    resolvedCaches.fakeLagCleanup(resolvedCaches._fakeLagState, nil)
+    pcall(function() if resolvedCaches.lagPanel.frame then resolvedCaches.lagPanel.frame:Destroy() end end)
+    resolvedCaches.Config.Movement.FlightEnabled = false
     clearFlight()
-    if originalWalkSpeed ~= nil then
-        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-        if hum then pcall(function() hum.WalkSpeed = originalWalkSpeed end) end
-        originalWalkSpeed = nil
+    if resolvedCaches.originalWalkSpeed ~= nil then
+        local hum = resolvedCaches.LocalPlayer.Character and resolvedCaches.LocalPlayer.Character:FindFirstChildOfClass("Humanoid", true)
+        if hum then pcall(function() hum.WalkSpeed = resolvedCaches.originalWalkSpeed end) end
+        resolvedCaches.originalWalkSpeed = nil
     end
-    pcall(function() hitSound:Destroy() end)
+    pcall(function() resolvedCaches.hitSound:Destroy() end)
     restoreWorld()
-    if fovCircle then fovCircle:Remove() end
-    if silentFovCircle then silentFovCircle:Remove() end
-    if targetTracer then targetTracer:Remove() end
-    for _, l in pairs(crosshairLines) do pcall(function() l:Remove() end) end
-    if crosshairLabel then pcall(function() crosshairLabel:Remove() end) end
-    pcall(function() mainRenderConn:Disconnect() end)
-    pcall(function() RunService:UnbindFromRenderStep(ANTIAIM_STEP_NAME) end)
-    pcall(function() Library:Unload() end)
-    pcall(function() if mobileGui then mobileGui:Destroy() end end)
+    if resolvedCaches.fovCircle then resolvedCaches.fovCircle:Remove() end
+    if resolvedCaches.silentFovCircle then resolvedCaches.silentFovCircle:Remove() end
+    if resolvedCaches.targetTracerGlow then resolvedCaches.targetTracerGlow:Remove() end
+    if resolvedCaches.targetTracer then resolvedCaches.targetTracer:Remove() end
+    if resolvedCaches.targetTracerDot then resolvedCaches.targetTracerDot:Remove() end
+    for _, l in pairs(resolvedCaches.crosshairLines) do pcall(function() l:Remove() end) end
+    if resolvedCaches.crosshairLabel then pcall(function() resolvedCaches.crosshairLabel:Remove() end) end
+    pcall(function() resolvedCaches.mainRenderConn:Disconnect() end)
+    pcall(function() resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.ANTIAIM_STEP_NAME) end)
+    pcall(function() resolvedCaches.Library:Unload() end)
+    pcall(function() if resolvedCaches.mobileGui then resolvedCaches.mobileGui:Destroy() end end)
 end
 
 getgenv().BrutalPvP_Unload = Unload

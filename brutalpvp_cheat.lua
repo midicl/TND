@@ -8,7 +8,6 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v18 | mobile scroll bar, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -134,7 +133,10 @@ resolvedCaches.loadLibrarySource = function()
     local scrollPatch = [[
     if _Instance:IsA('ScrollingFrame') then
         _Instance.Active = true;
-        _Instance.ScrollingEnabled = false;
+        -- Native Roblox scrolling works on touch and is far more reliable than
+        -- rewriting CanvasPosition ourselves. The custom handler below is now
+        -- only for dragging the visible thumb along the right edge.
+        _Instance.ScrollingEnabled = true;
         local parent = _Instance.Parent;
         if parent then
             local bar = Instance.new('Frame');
@@ -399,14 +401,24 @@ end
         table.insert(touchScrolls, inst)
     end
 
+    -- Native scrolling now handles swipes anywhere in the frame. This handler
+    -- only starts when the finger lands on the right-edge track, so the visible
+    -- thumb can also be dragged directly without double-scrolling the content.
     local function beginTouchScroll(pt, input)
-        local best, bestDepth = nil, -1
-        for _, frame in ipairs(touchScrolls) do
-            if frame.Parent and scrollVisible(frame) and scrollContains(frame, pt)
-                and scrollMaxY(frame) > 1 then
-                local d = scrollDepth(frame)
-                if d > bestDepth then
-                    best, bestDepth = frame, d
+        local best, bestData, bestDepth = nil, nil, -1
+        for frame, data in next, scrollBars do
+            if frame.Parent and scrollVisible(frame) and scrollMaxY(frame) > 1 then
+                local ok, onTrack = pcall(function()
+                    local ap = frame.AbsolutePosition
+                    local as = frame.AbsoluteSize
+                    return pt.X >= ap.X + as.X - 20 and pt.X <= ap.X + as.X + 4
+                        and pt.Y >= ap.Y and pt.Y <= ap.Y + as.Y
+                end)
+                if ok and onTrack then
+                    local d = scrollDepth(frame)
+                    if d > bestDepth then
+                        best, bestData, bestDepth = frame, data, d
+                    end
                 end
             end
         end
@@ -416,29 +428,31 @@ end
         activeScroll = {
             input = input,
             frame = best,
+            data = bestData,
             start = pt,
-            canvas = best.CanvasPosition,
             scale = sc,
         }
     end
 
     local function moveTouchScroll(pt, input)
         if not activeScroll then return end
-        -- Accept any Touch move while a scroll is active. Some mobile
-        -- executors pass a fresh InputObject on every TouchMoved event, so
-        -- matching object identity silently kills the scroll.
-        local dx = pt.X - activeScroll.start.X
-        local dy = pt.Y - activeScroll.start.Y
-        if math.abs(dx) + math.abs(dy) < 6 then return end
         local frame = activeScroll.frame
         if not frame or not frame.Parent then
             activeScroll = nil
             return
         end
-        frame.CanvasPosition = Vector2.new(
-            activeScroll.canvas.X,
-            math.clamp(activeScroll.canvas.Y - dy / activeScroll.scale, 0, scrollMaxY(frame))
-        )
+        local maxY = scrollMaxY(frame)
+        if maxY <= 1 then
+            activeScroll = nil
+            return
+        end
+        local bar = activeScroll.data and activeScroll.data.bar
+        local trackY = frame.AbsolutePosition.Y
+        local trackH = frame.AbsoluteSize.Y
+        local thumbH = (bar and bar.Visible and bar.AbsoluteSize.Y) or 18
+        local usable = math.max(1, trackH - thumbH)
+        local progress = math.clamp((pt.Y - trackY - thumbH * 0.5) / usable, 0, 1)
+        frame.CanvasPosition = Vector2.new(frame.CanvasPosition.X, progress * maxY)
     end
 
     local function endTouchScroll(input)
@@ -754,8 +768,10 @@ resolvedCaches.Config= {
         GunMaterialEnabled  = false,
     },
     Camera = {
-        FOVEnabled = false,
-        FOV        = 70,
+        FOVEnabled         = false,
+        FOV                = 70,
+        ForceThirdPerson   = false,
+        ThirdPersonDistance= 3.5,
     },
     Crosshair = {
         Enabled      = false,
@@ -795,6 +811,7 @@ resolvedCaches.Config= {
 
         DesyncRange    = 60,
         DesyncInterval = 0.15,
+        HeadDownAngle  = 80,
 
         PositionJitterEnabled  = true,
         PositionJitterStrength = 2,
@@ -858,10 +875,11 @@ resolvedCaches.Config= {
     },
     Settings = {
 
-        AutoLoadEnabled = false,
-        AutoLoadInstant = true,
-        AutoLoadPath    = "brutalpvp_cheat.lua",
-        MenuToggleKey   = "RightControl",
+        AutoLoadEnabled   = false,
+        AutoLoadInstant   = true,
+        AutoLoadPath      = "brutalpvp_cheat.lua",
+        MenuToggleKey     = "RightControl",
+        ShowKeybindList   = true,
     },
     TargetInfo = {
         Enabled        = false,
@@ -2678,154 +2696,287 @@ function resolvedCaches.displayCombatTarget(useCombatLock)
 end
 
 resolvedCaches.TI= {
-    frame = nil, image = nil, accent = nil, nameLabel = nil, healthLabel = nil,
+    frame = nil, backdrop = nil, accent = nil, sideAccent = nil, divider = nil,
+    imageFrame = nil, image = nil, nameLabel = nil, healthLabel = nil,
     healthNumberLabel = nil, distanceLabel = nil, visibleLabel = nil,
-    healthBg = nil, healthFill = nil, cachedUserId = nil,
+    sourceLabel = nil, statusDot = nil, healthBg = nil, healthFill = nil,
+    cachedUserId = nil,
 }
 
 -- Built with Linoria Library primitives so the HUD follows the menu theme.
 local function ensureTargetInfoPanel()
     local ti = resolvedCaches.TI
-    local complete = ti.frame and ti.image and ti.nameLabel and ti.healthLabel
-        and ti.healthNumberLabel and ti.distanceLabel and ti.visibleLabel
-        and ti.healthFill and ti.healthBg
+    local lib = resolvedCaches.Library
+    if not lib then return end
+
+    local complete = ti.frame and ti.frame.Parent and ti.backdrop and ti.accent
+        and ti.sideAccent and ti.divider and ti.imageFrame and ti.image
+        and ti.nameLabel and ti.healthLabel and ti.healthNumberLabel
+        and ti.distanceLabel and ti.visibleLabel and ti.sourceLabel
+        and ti.statusDot and ti.healthFill and ti.healthBg
     if complete then return end
 
     -- A partially created panel used to leave nil labels behind, which threw
-    -- "attempt to call a nil value" on the next render update. Rebuild it.
-    if ti.frame then pcall(function() ti.frame:Destroy() end) end
-    ti.frame, ti.image, ti.accent, ti.nameLabel = nil, nil, nil, nil
-    ti.healthLabel, ti.healthNumberLabel, ti.distanceLabel = nil, nil, nil
-    ti.visibleLabel, ti.healthBg, ti.healthFill, ti.cachedUserId = nil, nil, nil, nil
+    -- "attempt to call a nil value" on the next render update. Rebuild the
+    -- whole card and drop the old Linoria registry entries with it.
+    local oldParts = {
+        ti.frame, ti.backdrop, ti.accent, ti.sideAccent, ti.divider,
+        ti.imageFrame, ti.image, ti.nameLabel, ti.healthLabel,
+        ti.healthNumberLabel, ti.distanceLabel, ti.visibleLabel,
+        ti.sourceLabel, ti.statusDot, ti.healthBg, ti.healthFill,
+    }
+    for _, inst in ipairs(oldParts) do
+        if inst then
+            pcall(function()
+                if lib.RemoveFromRegistry then lib:RemoveFromRegistry(inst) end
+                inst:Destroy()
+            end)
+        end
+    end
+    ti.frame, ti.backdrop, ti.accent, ti.sideAccent, ti.divider = nil, nil, nil, nil, nil
+    ti.imageFrame, ti.image, ti.nameLabel, ti.healthLabel = nil, nil, nil, nil
+    ti.healthNumberLabel, ti.distanceLabel, ti.visibleLabel = nil, nil, nil
+    ti.sourceLabel, ti.statusDot, ti.healthBg, ti.healthFill = nil, nil, nil, nil
+    ti.cachedUserId = nil
 
-    local lib = resolvedCaches.Library
     local accent = lib.AccentColor or Color3.fromRGB(115, 138, 255)
-    local font = lib.FontColor or Color3.fromRGB(245, 245, 245)
+    local CARD_W, CARD_H = 288, 120
+    local BAR_W = 156
 
-    resolvedCaches.TI.frame = lib:Create('Frame', {
-        Size = UDim2.fromOffset(250, 104),
-        Position = UDim2.new(0.5, -125, 1, -132),
+    local function addCorner(inst, radius)
+        pcall(function()
+            lib:Create('UICorner', {
+                CornerRadius = UDim.new(0, radius),
+                Parent = inst,
+            })
+        end)
+    end
+
+    ti.frame = lib:Create('Frame', {
+        Size = UDim2.fromOffset(CARD_W, CARD_H),
+        Position = UDim2.new(0.5, -CARD_W / 2, 1, -146),
         BackgroundColor3 = lib.MainColor,
         BorderColor3 = lib.OutlineColor,
         BorderSizePixel = 1,
         Visible = false,
+        ZIndex = 90,
         Parent = lib.ScreenGui,
     })
+    addCorner(ti.frame, 5)
 
-    -- Slim accent strip across the top.
-    resolvedCaches.TI.accent = lib:Create('Frame', {
+    ti.backdrop = lib:Create('Frame', {
+        Size = UDim2.new(1, -8, 1, -8),
+        Position = UDim2.fromOffset(4, 4),
+        BackgroundColor3 = lib.BackgroundColor,
+        BackgroundTransparency = 0.35,
+        BorderSizePixel = 0,
+        ZIndex = 91,
+        Parent = ti.frame,
+    })
+    addCorner(ti.backdrop, 4)
+
+    ti.accent = lib:Create('Frame', {
         Size = UDim2.new(1, 0, 0, 3),
         BackgroundColor3 = accent,
         BorderSizePixel = 0,
-        Parent = resolvedCaches.TI.frame,
+        ZIndex = 95,
+        Parent = ti.frame,
     })
 
-    resolvedCaches.TI.image = lib:Create('ImageLabel', {
-        Size = UDim2.fromOffset(84, 84),
-        Position = UDim2.fromOffset(8, 10),
+    ti.sideAccent = lib:Create('Frame', {
+        Size = UDim2.fromOffset(3, CARD_H - 6),
+        Position = UDim2.fromOffset(0, 3),
+        BackgroundColor3 = accent,
+        BorderSizePixel = 0,
+        ZIndex = 95,
+        Parent = ti.frame,
+    })
+
+    ti.imageFrame = lib:Create('Frame', {
+        Size = UDim2.fromOffset(92, 92),
+        Position = UDim2.fromOffset(12, 17),
         BackgroundColor3 = lib.BackgroundColor,
         BorderColor3 = lib.OutlineColor,
         BorderSizePixel = 1,
+        ZIndex = 92,
+        Parent = ti.frame,
+    })
+    addCorner(ti.imageFrame, 4)
+
+    ti.image = lib:Create('ImageLabel', {
+        Size = UDim2.new(1, -4, 1, -4),
+        Position = UDim2.fromOffset(2, 2),
+        BackgroundColor3 = lib.BackgroundColor,
+        BorderSizePixel = 0,
         ScaleType = Enum.ScaleType.Crop,
         Image = "",
-        Parent = resolvedCaches.TI.frame,
+        ZIndex = 93,
+        Parent = ti.imageFrame,
+    })
+    addCorner(ti.image, 3)
+
+    ti.nameLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(156, 22),
+        Position = UDim2.fromOffset(116, 16),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 16,
+        ZIndex = 94,
+        Parent = ti.frame,
+    }, true)
+
+    ti.sourceLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(156, 15),
+        Position = UDim2.fromOffset(116, 37),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 94,
+        Parent = ti.frame,
+    }, true)
+    pcall(function()
+        local reg = lib.RegistryMap and lib.RegistryMap[ti.sourceLabel]
+        if reg and reg.Properties then reg.Properties.TextColor3 = 'AccentColor' end
+    end)
+
+    ti.divider = lib:Create('Frame', {
+        Size = UDim2.fromOffset(156, 1),
+        Position = UDim2.fromOffset(116, 56),
+        BackgroundColor3 = lib.OutlineColor,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+        ZIndex = 94,
+        Parent = ti.frame,
     })
 
-    pcall(function() lib:AddToRegistry(resolvedCaches.TI.frame, { BackgroundColor3 = 'MainColor' }, true) end)
-    pcall(function() lib:AddToRegistry(resolvedCaches.TI.image, { BackgroundColor3 = 'BackgroundColor' }, true) end)
-    pcall(function() lib:AddToRegistry(resolvedCaches.TI.accent, { BackgroundColor3 = 'AccentColor' }, true) end)
-
-    resolvedCaches.TI.nameLabel = lib:CreateLabel({
-        Size = UDim2.new(1, -105, 0, 20),
-        Position = UDim2.fromOffset(100, 10),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 15,
-        Parent = resolvedCaches.TI.frame,
-    }, true)
-
-    resolvedCaches.TI.healthLabel = lib:CreateLabel({
-        Size = UDim2.new(1, -105, 0, 18),
-        Position = UDim2.fromOffset(100, 32),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 13,
-        Parent = resolvedCaches.TI.frame,
-    }, true)
-
-    resolvedCaches.TI.distanceLabel = lib:CreateLabel({
-        Size = UDim2.new(1, -105, 0, 18),
-        Position = UDim2.fromOffset(100, 50),
+    ti.distanceLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(72, 16),
+        Position = UDim2.fromOffset(116, 61),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextSize = 12,
-        TextColor3 = font,
-        Parent = resolvedCaches.TI.frame,
+        ZIndex = 94,
+        Parent = ti.frame,
     }, true)
 
-    resolvedCaches.TI.visibleLabel = lib:CreateLabel({
-        Size = UDim2.new(1, -105, 0, 18),
-        Position = UDim2.fromOffset(100, 66),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 12,
-        Parent = resolvedCaches.TI.frame,
-    }, true)
-
-    resolvedCaches.TI.healthBg = lib:Create('Frame', {
-        Size = UDim2.fromOffset(140, 14),
-        Position = UDim2.fromOffset(100, 85),
-        BackgroundColor3 = Color3.fromRGB(28, 28, 34),
-        BackgroundTransparency = 0.25,
-        BorderColor3 = lib.OutlineColor,
-        BorderSizePixel = 1,
-        Parent = resolvedCaches.TI.frame,
-    })
-
-    resolvedCaches.TI.healthFill = lib:Create('Frame', {
-        Size = UDim2.fromOffset(140, 14),
-        Position = UDim2.fromOffset(100, 85),
+    ti.statusDot = lib:Create('Frame', {
+        Size = UDim2.fromOffset(6, 6),
+        Position = UDim2.fromOffset(190, 64),
         BackgroundColor3 = Color3.fromRGB(80, 220, 120),
         BorderSizePixel = 0,
-        Parent = resolvedCaches.TI.frame,
+        ZIndex = 95,
+        Parent = ti.frame,
     })
+    addCorner(ti.statusDot, 3)
 
-    -- HP number sits directly on top of the square health bar.
-    resolvedCaches.TI.healthNumberLabel = lib:CreateLabel({
-        Size = UDim2.fromOffset(140, 14),
-        Position = UDim2.fromOffset(100, 85),
+    ti.visibleLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(82, 16),
+        Position = UDim2.fromOffset(201, 61),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 94,
+        Parent = ti.frame,
+    }, true)
+    -- Status color is driven by line of sight, so it must not be overwritten
+    -- by a theme refresh.
+    pcall(function() if lib.RemoveFromRegistry then lib:RemoveFromRegistry(ti.visibleLabel) end end)
+
+    ti.healthLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(156, 15),
+        Position = UDim2.fromOffset(116, 78),
+        Text = "HEALTH",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 94,
+        Parent = ti.frame,
+    }, true)
+
+    ti.healthBg = lib:Create('Frame', {
+        Size = UDim2.fromOffset(BAR_W, 14),
+        Position = UDim2.fromOffset(116, 95),
+        BackgroundColor3 = lib.BackgroundColor,
+        BackgroundTransparency = 0.2,
+        BorderColor3 = lib.OutlineColor,
+        BorderSizePixel = 1,
+        ZIndex = 94,
+        Parent = ti.frame,
+    })
+    addCorner(ti.healthBg, 3)
+
+    ti.healthFill = lib:Create('Frame', {
+        Size = UDim2.fromOffset(BAR_W, 14),
+        Position = UDim2.fromOffset(116, 95),
+        BackgroundColor3 = Color3.fromRGB(80, 220, 120),
+        BorderSizePixel = 0,
+        ZIndex = 95,
+        Parent = ti.frame,
+    })
+    addCorner(ti.healthFill, 3)
+
+    ti.healthNumberLabel = lib:CreateLabel({
+        Size = UDim2.fromOffset(BAR_W, 14),
+        Position = UDim2.fromOffset(116, 95),
         Text = "100 / 100",
         TextXAlignment = Enum.TextXAlignment.Center,
         TextYAlignment = Enum.TextYAlignment.Center,
         TextSize = 11,
-        TextStrokeTransparency = 0.55,
+        TextStrokeTransparency = 0.35,
         BackgroundTransparency = 1,
-        ZIndex = 3,
-        Parent = resolvedCaches.TI.frame,
+        ZIndex = 96,
+        Parent = ti.frame,
     }, true)
-    resolvedCaches.TI.healthNumberLabel.ZIndex = 3
+
+    pcall(function() lib:AddToRegistry(ti.frame, { BackgroundColor3 = 'MainColor', BorderColor3 = 'OutlineColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.backdrop, { BackgroundColor3 = 'BackgroundColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.accent, { BackgroundColor3 = 'AccentColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.sideAccent, { BackgroundColor3 = 'AccentColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.imageFrame, { BackgroundColor3 = 'BackgroundColor', BorderColor3 = 'OutlineColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.image, { BackgroundColor3 = 'BackgroundColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.divider, { BackgroundColor3 = 'OutlineColor' }, true) end)
+    pcall(function() lib:AddToRegistry(ti.healthBg, { BackgroundColor3 = 'BackgroundColor', BorderColor3 = 'OutlineColor' }, true) end)
+end
+
+local function hideTargetInfoPanel()
+    local ti = resolvedCaches.TI
+    if ti.frame then ti.frame.Visible = false end
+    ti.cachedUserId = nil
 end
 
 local function updateTargetInfoPanel()
-    if not resolvedCaches.Config.TargetInfo.Enabled then
-        if resolvedCaches.TI.frame then resolvedCaches.TI.frame.Visible = false end
+    local cfg = resolvedCaches.Config.TargetInfo
+    if not cfg.Enabled then
+        hideTargetInfoPanel()
         return
     end
 
-    -- Prefer the real Silent Aim / Aimbot lock, then scan using the same FOV
-    -- and target part those systems use. This keeps the panel correct even
-    -- before a key is held.
-    local plr, pos, part, sourceName = resolvedCaches.displayCombatTarget(
-        resolvedCaches.Config.TargetInfo.UseCombatTarget
-    )
-    if not plr then
-        local aim = resolvedCaches.Config.Aimbot
+    local aim = resolvedCaches.Config.Aimbot
+    local fov = aim.FOV
+    if type(fov) ~= "number" then fov = 180 end
+    local plr, pos, part, sourceName
+
+    -- Prefer the real Silent Aim / Aimbot lock, then scan with the same FOV and
+    -- target part those systems use. This keeps the panel correct even before
+    -- a key is held.
+    if cfg.UseCombatTarget then
+        plr, pos, part, sourceName = resolvedCaches.displayCombatTarget(true)
+    end
+
+    if not (plr and pos) then
         plr, pos, part = getClosestTarget(
-            aim.FOV, aim.TargetPart, false, getAimCenter(),
+            fov, aim.TargetPart or "Head", false, getAimCenter(),
             aim.UseClosestPart or aim.TargetPart == "Closest"
         )
         sourceName = "Look"
     end
 
+    -- Last resort: use the Target Info radius so the card still appears in
+    -- games where the combat FOV is tiny or completely off-screen.
+    local tracerFov = cfg.TracerRadius
+    if type(tracerFov) ~= "number" then tracerFov = 400 end
+    if not (plr and pos) and tracerFov > fov then
+        plr, pos, part = getClosestTarget(tracerFov, "Closest", false, getAimCenter(), true)
+        sourceName = "Nearby"
+    end
+
     if not (plr and pos) then
-        if resolvedCaches.TI.frame then resolvedCaches.TI.frame.Visible = false end
-        resolvedCaches.TI.cachedUserId = nil
+        hideTargetInfoPanel()
         return
     end
 
@@ -2833,7 +2984,7 @@ local function updateTargetInfoPanel()
     local ti = resolvedCaches.TI
     if not (ti.frame and ti.image and ti.nameLabel and ti.healthLabel
         and ti.healthNumberLabel and ti.distanceLabel and ti.visibleLabel
-        and ti.healthFill) then
+        and ti.sourceLabel and ti.statusDot and ti.healthFill) then
         return
     end
     ti.frame.Visible = true
@@ -2841,48 +2992,63 @@ local function updateTargetInfoPanel()
     local char = getCharacterOf(plr)
     local hum = char and char:FindFirstChildOfClass("Humanoid", true)
     local maxHp = hum and hum.MaxHealth or 100
-    local hp = hum and math.clamp(hum.Health, 0, maxHp) or 0
-    local ratio = math.clamp(hp / math.max(maxHp, 1), 0, 1)
+    if type(maxHp) ~= "number" or maxHp <= 0 then maxHp = 100 end
+    local hp = hum and type(hum.Health) == "number" and math.clamp(hum.Health, 0, maxHp) or 0
+    local ratio = math.clamp(hp / maxHp, 0, 1)
 
-    local hpText = hum and (math.floor(hp) .. " / " .. math.floor(maxHp)) or "? / ?"
-    resolvedCaches.TI.nameLabel.Text = plr.Name
-    resolvedCaches.TI.healthLabel.Text = hum and ("HP: " .. hpText) or "HP: ?"
-    resolvedCaches.TI.healthNumberLabel.Text = hpText
+    local hpText = hum and (math.floor(hp + 0.5) .. " / " .. math.floor(maxHp + 0.5)) or "? / ?"
+    ti.nameLabel.Text = plr.Name
+    ti.healthLabel.Text = "HEALTH"
+    ti.healthNumberLabel.Text = hpText
 
-    resolvedCaches.TI.healthFill.Size = UDim2.fromOffset(math.max(1, 140 * ratio), 14)
-    resolvedCaches.TI.healthFill.BackgroundColor3 = ratio > 0.6
+    ti.healthFill.Size = UDim2.fromOffset(math.max(1, 156 * ratio), 14)
+    ti.healthFill.BackgroundColor3 = ratio > 0.6
         and Color3.fromRGB(80, 220, 120)
         or (ratio > 0.3 and Color3.fromRGB(245, 190, 70) or Color3.fromRGB(235, 75, 75))
 
-    local distanceText = ""
-    if resolvedCaches.Config.TargetInfo.ShowDistance then
+    if cfg.ShowDistance then
         local okDist, dist = pcall(function()
             return (pos - resolvedCaches.Camera.CFrame.Position).Magnitude
         end)
-        if okDist and type(dist) == "number" then
-            distanceText = math.floor(dist + 0.5) .. "m"
-        end
-    end
-    ti.distanceLabel.Text = distanceText
-
-    local visible = isTargetVisible(resolvedCaches.Camera.CFrame.Position, pos, char, true)
-    local status = visible and "Visible" or "No LOS"
-    if resolvedCaches.Config.TargetInfo.ShowSource then
-        resolvedCaches.TI.visibleLabel.Text = tostring(sourceName or "Look") .. "  |  " .. status
+        ti.distanceLabel.Text = (okDist and type(dist) == "number")
+            and (math.floor(dist + 0.5) .. "m") or ""
     else
-        resolvedCaches.TI.visibleLabel.Text = status
+        ti.distanceLabel.Text = ""
     end
-    resolvedCaches.TI.visibleLabel.TextColor3 = visible and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(235, 90, 90)
 
-    if resolvedCaches.TI.cachedUserId ~= plr.UserId then
-        resolvedCaches.TI.cachedUserId = plr.UserId
+    if cfg.ShowSource then
+        local src = tostring(sourceName or "Look")
+        local partName = part and part.Name or ""
+        ti.sourceLabel.Text = partName ~= "" and (src .. "  |  " .. partName) or src
+        ti.sourceLabel.Visible = true
+    else
+        ti.sourceLabel.Text = ""
+        ti.sourceLabel.Visible = false
+    end
+
+    local okVisible, visible = pcall(function()
+        return isTargetVisible(resolvedCaches.Camera.CFrame.Position, pos, char, true)
+    end)
+    local inSight = okVisible and visible == true
+    local statusColor = inSight
+        and Color3.fromRGB(80, 220, 120)
+        or Color3.fromRGB(235, 90, 90)
+    ti.visibleLabel.Text = inSight and "Visible" or "No LOS"
+    ti.visibleLabel.TextColor3 = statusColor
+    ti.statusDot.BackgroundColor3 = statusColor
+
+    if ti.cachedUserId ~= plr.UserId then
+        ti.cachedUserId = plr.UserId
+        ti.image.Image = ""
         local userId = plr.UserId
+        local imageAtRequest = ti.image
         task.spawn(function()
             local ok, content = pcall(function()
                 return resolvedCaches.Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
             end)
-            if ok and content and resolvedCaches.TI.cachedUserId == userId then
-                resolvedCaches.TI.image.Image = content
+            if ok and content and ti.cachedUserId == userId
+                and ti.image == imageAtRequest and imageAtRequest.Parent then
+                imageAtRequest.Image = content
             end
         end)
     end
@@ -2896,6 +3062,47 @@ local function updateCameraFOV()
     if resolvedCaches.Config.Camera.FOVEnabled then
         resolvedCaches.Camera.FieldOfView = resolvedCaches.Config.Camera.FOV
     end
+end
+
+-- Some games hard-lock the camera into first person. Re-assert Custom/Follow
+-- every frame and push the humanoid camera offset back so the view is usable.
+local function updateForceThirdPerson()
+    local cfg = resolvedCaches.Config.Camera
+    local char = resolvedCaches.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+    if not cfg.ForceThirdPerson then
+        local old = resolvedCaches._forceThird
+        if old and old.hum and old.hum.Parent then
+            pcall(function()
+                old.hum.CameraOffset = old.offset
+                resolvedCaches.Camera.CameraType = old.cameraType
+                resolvedCaches.Camera.CameraSubject = old.subject
+            end)
+        end
+        resolvedCaches._forceThird = nil
+        return
+    end
+
+    if not hum then return end
+
+    if not resolvedCaches._forceThird or resolvedCaches._forceThird.hum ~= hum then
+        local okType, cameraType = pcall(function() return resolvedCaches.Camera.CameraType end)
+        local okSubject, subject = pcall(function() return resolvedCaches.Camera.CameraSubject end)
+        local okOffset, offset = pcall(function() return hum.CameraOffset end)
+        resolvedCaches._forceThird = {
+            hum = hum,
+            cameraType = okType and cameraType or Enum.CameraType.Custom,
+            subject = okSubject and subject or nil,
+            offset = okOffset and offset or Vector3.new(0, 0, 0),
+        }
+    end
+
+    pcall(function()
+        resolvedCaches.Camera.CameraType = Enum.CameraType.Custom
+        resolvedCaches.Camera.CameraSubject = hum
+        hum.CameraOffset = Vector3.new(0, 0, cfg.ThirdPersonDistance)
+    end)
 end
 
 local function updateCameraStretch()
@@ -3074,8 +3281,40 @@ local function restoreWorld()
     end
 end
 
+local function clearHeadDown()
+    local head = resolvedCaches._headDownHead
+    local original = resolvedCaches._headDownOriginal
+    if head and original then
+        pcall(function() head.CFrame = original end)
+    end
+    resolvedCaches._headDownHead = nil
+    resolvedCaches._headDownOriginal = nil
+end
+
+-- Head Down rotates only the neck/head joint. FakeDown tilts HumanoidRootPart
+-- and flips the whole body; this keeps the rig upright like a first-person view.
+local function applyHeadDown(char, angle)
+    if not char then return end
+    local head = char:FindFirstChild("HitboxHead", true) or char:FindFirstChild("Head", true)
+    if not head then return end
+    local tilt = CFrame.Angles(-math.rad(math.clamp(angle or 80, 0, 89)), 0, 0)
+    local neck = char:FindFirstChild("Neck", true) or head:FindFirstChild("Neck", true)
+    if neck and neck:IsA("Motor6D") then
+        pcall(function() neck.Transform = tilt end)
+        return
+    end
+    if resolvedCaches._headDownHead ~= head then
+        local ok, original = pcall(function() return head.CFrame end)
+        resolvedCaches._headDownHead = head
+        resolvedCaches._headDownOriginal = ok and original or nil
+    end
+    pcall(function() head.CFrame = CFrame.new(head.Position) * tilt end)
+end
+
 local function updateAntiAim()
-    if not resolvedCaches.Config.AntiAim.Enabled then return end
+    local AA = resolvedCaches.Config.AntiAim
+    if not AA.Enabled or AA.Mode ~= "Head Down" then clearHeadDown() end
+    if not AA.Enabled then return end
     -- Fake Lag owns the rig while it is active; letting Anti-Aim write the real
     -- root part too would desync the server view and snap the caught-up body.
     if resolvedCaches.Config.FakeLag.Enabled and resolvedCaches._fakeLagState.active then return end
@@ -3083,7 +3322,6 @@ local function updateAntiAim()
     local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
 
-    local AA = resolvedCaches.Config.AntiAim
     if AA.Mode ~= "Desync" and AA.jitterOffset then
 
         AA.jitterOffset = nil
@@ -3097,6 +3335,8 @@ local function updateAntiAim()
     elseif AA.Mode == "Jitter" then
         AA.flip = not AA.flip
         hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, AA.flip and math.rad(90) or math.rad(-90), 0)
+    elseif AA.Mode == "Head Down" then
+        applyHeadDown(char, AA.HeadDownAngle)
     elseif AA.Mode == "FakeDown" then
         hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(math.rad(-85), 0, 0)
     elseif AA.Mode == "Desync" then
@@ -5716,7 +5956,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v18"
+    local MARKER = "TND SILENT FIX v20"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -6465,6 +6705,18 @@ resolvedCaches.CameraBox:AddSlider("CameraFOV", {
         if resolvedCaches.Config.Camera.FOVEnabled then resolvedCaches.Camera.FieldOfView = v end
     end,
 })
+resolvedCaches.CameraBox:AddToggle("CameraForceThirdPerson", {
+    Text = "Force Third Person", Default = resolvedCaches.Config.Camera.ForceThirdPerson,
+    Callback = function(v)
+        resolvedCaches.Config.Camera.ForceThirdPerson = v
+        sv({"CameraThirdPersonDistance"}, v)
+    end,
+})
+resolvedCaches.CameraBox:AddSlider("CameraThirdPersonDistance", {
+    Text = "Camera Distance", Default = resolvedCaches.Config.Camera.ThirdPersonDistance,
+    Min = 0.5, Max = 12, Rounding = 1, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Camera.ThirdPersonDistance = v end,
+})
 resolvedCaches.ARBox= resolvedCaches.Tabs.Visuals:AddLeftGroupbox("Aspect Ratio")
 resolvedCaches.ARBox:AddToggle("AREnabled", {
     Text = "Enable Stretch", Default = resolvedCaches.Config.CameraStretch.Enabled,
@@ -6731,11 +6983,11 @@ resolvedCaches.AntiAimBox:AddToggle("AAEnabled", {
     Text = "Enable Anti-Aim", Default = resolvedCaches.Config.AntiAim.Enabled,
     Callback = function(v)
         resolvedCaches.Config.AntiAim.Enabled = v
-        sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, v)
+        sv({"AAMode","AASpeed","AAHeadDownAngle","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, v)
     end,
 })
 resolvedCaches.AntiAimBox:AddDropdown("AAMode", {
-    Values = { "Spin", "Jitter", "FakeDown", "Desync", "Reverse" }, Default = 1,
+    Values = { "Spin", "Jitter", "FakeDown", "Head Down", "Desync", "Reverse" }, Default = 1,
     Text = "Mode",
     Callback = function(v) resolvedCaches.Config.AntiAim.Mode = v end,
 })
@@ -6743,6 +6995,11 @@ resolvedCaches.AntiAimBox:AddSlider("AASpeed", {
     Text = "Spin Speed", Default = resolvedCaches.Config.AntiAim.Speed,
     Min = 1, Max = 60, Rounding = 0, Compact = true,
     Callback = function(v) resolvedCaches.Config.AntiAim.Speed = v end,
+})
+resolvedCaches.AntiAimBox:AddSlider("AAHeadDownAngle", {
+    Text = "Head Down Angle", Default = resolvedCaches.Config.AntiAim.HeadDownAngle,
+    Min = 10, Max = 89, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.AntiAim.HeadDownAngle = v end,
 })
 resolvedCaches.AntiAimBox:AddSlider("AADesyncRange", {
     Text = "Desync Range", Default = resolvedCaches.Config.AntiAim.DesyncRange,
@@ -7308,6 +7565,13 @@ resolvedCaches.LabelRefs.MenuToggleKey:AddKeyPicker("MenuToggleKey", {
     end,
 })
 resolvedCaches.Library.ToggleKeybind = Options.MenuToggleKey
+resolvedCaches.MenuBox:AddToggle("SettingsShowKeybindList", {
+    Text = "Show Keybind List", Default = resolvedCaches.Config.Settings.ShowKeybindList,
+    Callback = function(v)
+        resolvedCaches.Config.Settings.ShowKeybindList = v
+        pcall(function() resolvedCaches.Library.KeybindFrame.Visible = v end)
+    end,
+})
 
 resolvedCaches.AutoLoadBox= resolvedCaches.Tabs.Config:AddRightGroupbox("Auto Load")
 resolvedCaches.AutoLoadBox:AddToggle("SettingsAutoLoad", {
@@ -7359,6 +7623,12 @@ if isfile and isfile(teleportSnapshotPath()) then
     pcall(function() resolvedCaches.SaveManager:Load("_TeleportSnapshot") end)
     pcall(function() delfile(teleportSnapshotPath()) end)
 end
+
+-- Linoria creates the floating keybind panel hidden. Apply the saved setting
+-- after config load so it actually appears when enabled.
+pcall(function()
+    resolvedCaches.Library.KeybindFrame.Visible = resolvedCaches.Config.Settings.ShowKeybindList
+end)
 
 task.defer(function()
     sv({"ESPBoxStyle","ESPSkeleton","ESPChinaHat","ESPTracers","ESPTracerPosition","ESPName","ESPHealth","ESPHealthBar","ESPDistance","ESPTeamCheck","ESPMaxDistance"}, resolvedCaches.Config.ESP.Enabled)
@@ -7546,6 +7816,7 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     safeStep("updateHeldKeys", updateHeldKeys)
     safeStep("updateCameraFOV", updateCameraFOV)
+    safeStep("updateForceThirdPerson", updateForceThirdPerson)
     safeStep("updateAimbot", updateAimbot)
     safeStep("updateSilentAim", updateSilentAim)
     -- Neither Look At Target wanted the rig this frame: give AutoRotate back.
@@ -7583,7 +7854,8 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     -- Always run this throttled update, even when disabled, so turning the
     -- Target Info toggle off actually hides the panel instead of freezing it.
-    if resolvedCaches._renderFrame % 4 == 0 then
+    -- 30 Hz keeps the card responsive without a full scan every frame.
+    if resolvedCaches._renderFrame % 2 == 0 then
         safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
     end
 end)

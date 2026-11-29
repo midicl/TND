@@ -29,6 +29,11 @@ resolvedCaches.loadLibrarySource = function()
     src = string.gsub(src, "InputService:IsMouseButtonPressed%(Enum%.UserInputType%.MouseButton1%)", "isClickHeld()")
     src = string.gsub(src, "Mouse%.X", "pointerPos().X")
     src = string.gsub(src, "Mouse%.Y", "pointerPos().Y")
+    -- Linoria draws a fake triangle cursor while the menu is open. On touch
+    -- devices that triangle just sits on the screen, so replace it with a
+    -- no-op drawing object and stop hiding the system cursor.
+    src = string.gsub(src, "Drawing%.new%('Triangle'%)", "fakeDrawing()")
+    src = string.gsub(src, "InputService%.MouseIconEnabled = false;", "-- touch UI: leave cursor state alone")
 
     local patch = [[
     local touchHeld = false
@@ -56,6 +61,17 @@ resolvedCaches.loadLibrarySource = function()
         touchHeld = false
         touchInput = nil
     end)
+    -- TouchMoved is the reliable way to follow a finger while dragging.
+    -- InputChanged sometimes hands back a different InputObject each frame.
+    InputService.TouchMoved:Connect(function(touch)
+        if touchHeld then
+            touchPoint = Vector2.new(touch.Position.X, touch.Position.Y)
+        end
+    end)
+    -- No-op object used in place of Linoria's Drawing cursor on mobile.
+    local function fakeDrawing()
+        return setmetatable({}, { __index = function() return function() end end })
+    end
     local function isClickInput(Input)
         if Input.UserInputType == Enum.UserInputType.Touch then return true end
         return Input.UserInputType == Enum.UserInputType.MouseButton1 and not touchHeld
@@ -4008,16 +4024,9 @@ resolvedCaches.mouseHookOk= (not resolvedCaches.Config.SilentAim.StealthMode) an
                             local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
                             if ok and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
                         end
-                        -- Keep the original aim rotation. Some games (e.g. gun
-                        -- systems) derive bullet direction from Mouse.Hit.LookVector;
-                        -- an identity CFrame there silently breaks every shot.
-                        local look = resolvedCaches.Camera.CFrame.LookVector
-                        if resolvedCaches.oldMouseIndex then
-                            local okOrig, orig = pcall(function() return resolvedCaches.oldMouseIndex(self, "Hit") end)
-                            if okOrig and typeof(orig) == "CFrame" then look = orig.LookVector end
-                        end
-                        if look.Magnitude < 0.0001 then look = resolvedCaches.Camera.CFrame.LookVector end
-                        return CFrame.new(aimPoint, aimPoint + look)
+                        -- Restored from the old working version: games that
+                        -- read Mouse.Hit.p expect this exact identity CFrame.
+                        return CFrame.new(aimPoint)
                     end
                 elseif key == "Target" and resolvedCaches.silentLockPart then
                     return resolvedCaches.silentLockPart
@@ -4096,80 +4105,50 @@ resolvedCaches.LEGACY_RAY_METHODS= {
 }
 
 local function tryMagicBulletRewrite(args)
-    local aimPoint = resolvedCaches.silentLockPos
-    if not aimPoint then return false end
-
-    -- Never rewrite non-shooting remotes. Games send reload/equip/chat data
-    -- through FireServer too; touching those packets is what breaks gun input.
-    for i = 1, #args do
-        local v = args[i]
-        if type(v) == "string" and string.find(v:lower(), "reload") then return false end
-        if type(v) == "string" and string.find(v:lower(), "equip") then return false end
-        if type(v) == "string" and string.find(v:lower(), "unequip") then return false end
-        if type(v) == "string" and string.find(v:lower(), "inventory") then return false end
-    end
-
-    -- Read the ORIGINAL Mouse.Hit, not our hooked value, otherwise the
-    -- comparison follows the aim point and rewrites unrelated positions.
+    -- Restored from the old working version: read the real Mouse.Hit through
+    -- the saved metamethod, match Vector3 bullet positions near it (or the
+    -- camera crosshair for custom-camera games), and replace those positions.
     local mouseHit = nil
     if resolvedCaches.oldMouseIndex then
-        local okHit, hit = pcall(function() return resolvedCaches.oldMouseIndex(resolvedCaches.LocalMouse, "Hit") end)
+        local okHit, hit = pcall(function()
+            return resolvedCaches.oldMouseIndex(resolvedCaches.LocalMouse, "Hit")
+        end)
+        if okHit and typeof(hit) == "CFrame" then mouseHit = hit.Position end
+    else
+        local okHit, hit = pcall(function() return resolvedCaches.LocalMouse.Hit end)
         if okHit and typeof(hit) == "CFrame" then mouseHit = hit.Position end
     end
+    if not mouseHit then return false end
 
-    local camCF = resolvedCaches.Camera.CFrame
-    local crosshairParams = resolvedCaches.crosshairRayParams
-    if not crosshairParams then
-        crosshairParams = RaycastParams.new()
-        crosshairParams.FilterType = Enum.RaycastFilterType.Exclude
-        resolvedCaches.crosshairRayParams = crosshairParams
+    local crosshairHit = mouseHit
+    if resolvedCaches.detectedGame and resolvedCaches.detectedGame ~= "Unknown" then
+        local camCF = resolvedCaches.Camera.CFrame
+        local rcParams = RaycastParams.new()
+        rcParams.FilterType = Enum.RaycastFilterType.Exclude
+        local myChar = resolvedCaches.LocalPlayer.Character
+        if myChar then rcParams.FilterDescendantsInstances = { myChar } end
+        local rcResult = workspace:Raycast(camCF.Position, camCF.LookVector * 2000, rcParams)
+        crosshairHit = rcResult and rcResult.Position or (camCF.Position + camCF.LookVector * 500)
     end
-    crosshairParams.FilterDescendantsInstances = resolvedCaches.LocalPlayer.Character and { resolvedCaches.LocalPlayer.Character } or {}
-    local rcResult = workspace:Raycast(camCF.Position, camCF.LookVector * 2000, crosshairParams)
-    local crosshairHit = rcResult and rcResult.Position or (camCF.Position + camCF.LookVector * 500)
 
+    local aimPoint = resolvedCaches.silentLockPos
     if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
         local okVel, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
         if okVel and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
     end
 
-    local function nearAim(v)
-        local p = (typeof(v) == "CFrame") and v.Position or v
-        if typeof(p) ~= "Vector3" then return false end
-        if mouseHit and (p - mouseHit).Magnitude <= 6 then return true end
-        return (p - crosshairHit).Magnitude <= 15
-    end
-
-    local changes = {}
-    local function rewrite(list, depth)
-        if depth > 2 then return end
-        for i, v in ipairs(list) do
-            local t = typeof(v)
-            if (t == "Vector3" or t == "CFrame") and nearAim(v) then
-                local replacement
-                if t == "CFrame" then
-                    local look = v.LookVector
-                    if look.Magnitude < 0.0001 then look = camCF.LookVector end
-                    replacement = CFrame.new(aimPoint, aimPoint + look)
-                else
-                    replacement = aimPoint
-                end
-                table.insert(changes, { list = list, index = i, original = v })
-                list[i] = replacement
-            elseif t == "table" then
-                rewrite(v, depth + 1)
+    local rewrote = false
+    for i, v in ipairs(args) do
+        if typeof(v) == "Vector3" then
+            local matchMouse = (v - mouseHit).Magnitude <= 4
+            local matchCross = (v - crosshairHit).Magnitude <= 10
+            if matchMouse or matchCross then
+                args[i] = aimPoint
+                rewrote = true
             end
         end
     end
-
-    rewrite(args, 1)
-    -- Rewriting many values means this is not a simple bullet packet; pass the
-    -- original arguments through untouched instead of sending corrupt data.
-    if #changes == 0 or #changes > 2 then
-        for _, c in ipairs(changes) do c.list[c.index] = c.original end
-        return false
-    end
-    return true
+    return rewrote
 end
 
 resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
@@ -4275,7 +4254,9 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
                         end
                     end
                 end
-            elseif method == "FireServer" and methodActive("RemoteArgs") then
+            -- Old behavior: RemoteArgs rewriting only runs when RemoteArgs is
+            -- explicitly selected. It must not fire under the default "All".
+            elseif method == "FireServer" and resolvedCaches.Config.SilentAim.Method == "RemoteArgs" then
                 if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
                     if tryMagicBulletRewrite(args) then
                         return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
@@ -6139,10 +6120,7 @@ if resolvedCaches.isMobile then
             startPos = btn.Position
         end)
 
-        btn.InputChanged:Connect(function(input)
-            if not dragging then return end
-            if input ~= activeInput and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
-            local point = Vector2.new(input.Position.X, input.Position.Y)
+        local function applyDragPoint(point)
             if (point - startPoint).Magnitude > 8 then moved = true end
             if moved then
                 local vp2 = workspace.CurrentCamera.ViewportSize
@@ -6150,6 +6128,20 @@ if resolvedCaches.isMobile then
                     0, math.clamp(startPos.X.Offset + (point.X - startPoint.X), 0, vp2.X - 56),
                     0, math.clamp(startPos.Y.Offset + (point.Y - startPoint.Y), 0, vp2.Y - 56)
                 )
+            end
+        end
+
+        btn.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input ~= activeInput and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            applyDragPoint(Vector2.new(input.Position.X, input.Position.Y))
+        end)
+
+        -- InputChanged can hand back a different InputObject for each touch
+        -- move, so also follow the global TouchMoved stream.
+        resolvedCaches.UserInputService.TouchMoved:Connect(function(touch)
+            if dragging then
+                applyDragPoint(Vector2.new(touch.Position.X, touch.Position.Y))
             end
         end)
 

@@ -310,6 +310,7 @@ resolvedCaches.Config= {
         Range         = 1000,
 
         Method        = "All",
+        DirectFire    = true,
         HitChance     = 100,
         Prediction    = 0,
         Smoothness    = 0,
@@ -3931,10 +3932,10 @@ local function updateCrosshair()
     end
 end
 
--- Exact target-selection helpers from the original backup. Silent Aim uses
--- these instead of the newer shared Aimbot helpers so its sticky/FOV behavior
--- matches the old working version. Stored on resolvedCaches to avoid new
--- top-level locals (Luau main chunk cap is 200).
+-- Target-selection helpers from the original backup. The newer shared Aimbot
+-- helpers stay primary; these are only a fallback when the live-cursor scan
+-- finds no target. Stored on resolvedCaches to avoid new top-level locals
+-- (Luau main chunk cap is 200).
 function resolvedCaches.oldSilentGetCharacterOf(plr)
     local char = plr.Character
     if char then return char end
@@ -4119,6 +4120,121 @@ local function updateSilentAim()
     end
 end
 
+-- Direct-fire compatibility path from the older working script. The newer
+-- shared targeting above stays primary; this only sends the game's shooting
+-- remote with the already-resolved aim point/part/team color. Everything is
+-- stored on resolvedCaches so the Luau main-chunk local cap is untouched.
+resolvedCaches.saFiring = false
+resolvedCaches.saLastDirectFire = 0
+resolvedCaches.dhMainEv = nil
+resolvedCaches.saToolConns = {}
+resolvedCaches.saCharAddedConn = nil
+resolvedCaches.saToolChildAddedConn = nil
+
+function resolvedCaches.getMainEvent()
+    if resolvedCaches.dhMainEv and resolvedCaches.dhMainEv.Parent then
+        return resolvedCaches.dhMainEv
+    end
+    local ok, ev = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        return rs:FindFirstChild("MainEvent", true) or rs:WaitForChild("MainEvent", 3)
+    end)
+    if ok and ev then
+        resolvedCaches.dhMainEv = ev
+        return ev
+    end
+    resolvedCaches.dhMainEv = nil
+    return nil
+end
+
+function resolvedCaches.saShouldRedirect()
+    if not resolvedCaches.Config.SilentAim.Enabled then return false end
+    if resolvedCaches.saFiring then return true end
+    -- Once the real shooting remote is known, generic hooks stay off between
+    -- shots so they cannot interfere with the newer targeting/HUD fixes.
+    if resolvedCaches.Config.SilentAim.DirectFire and resolvedCaches.dhMainEv
+        and resolvedCaches.dhMainEv.Parent then
+        return false
+    end
+    return resolvedCaches.fireHeld
+end
+
+function resolvedCaches.saDirectFire()
+    if not resolvedCaches.Config.SilentAim.Enabled then return false end
+    if not resolvedCaches.Config.SilentAim.DirectFire then return false end
+    if resolvedCaches.saFiring then return false end
+
+    local now = tick()
+    if now - resolvedCaches.saLastDirectFire < 0.06 then return false end
+
+    -- Shared targeting first; updateSilentAim already falls back to the old
+    -- LocalMouse helpers only if the newer scan finds no target at all.
+    updateSilentAim()
+    local aimPoint = resolvedCaches.silentLockPos
+    local targetPart = resolvedCaches.silentLockPart
+    if not aimPoint then return false end
+
+    local mainEv = resolvedCaches.getMainEvent()
+    if not mainEv then return false end
+
+    resolvedCaches.saLastDirectFire = now
+    resolvedCaches.saFiring = true
+    resolvedCaches.fireHeld = true
+    registerShotAttempt()
+
+    local teamColor = nil
+    pcall(function() teamColor = resolvedCaches.LocalPlayer.TeamColor end)
+
+    local fired = false
+    pcall(function()
+        mainEv:FireServer("UpdateMousePos", aimPoint)
+        for _ = 1, 20 do
+            mainEv:FireServer("Shoot", aimPoint, targetPart, teamColor)
+        end
+        fired = true
+    end)
+
+    task.delay(0.05, function()
+        resolvedCaches.saFiring = false
+        local fireOpt = Options and Options.SilentKey
+        local keepHeld = (resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.Config.SilentAim.AlwaysOn)
+            or ((fireOpt and fireOpt:GetState()) or false)
+        if not keepHeld then resolvedCaches.fireHeld = false end
+    end)
+
+    return fired
+end
+
+function resolvedCaches.saWatchTool(tool)
+    if not tool or not tool:IsA("Tool") then return end
+    if resolvedCaches.saToolConns[tool] then return end
+    resolvedCaches.saToolConns[tool] = tool.Activated:Connect(function()
+        resolvedCaches.saDirectFire()
+    end)
+end
+
+function resolvedCaches.saWatchCharacter(char)
+    pcall(function()
+        if resolvedCaches.saToolChildAddedConn then resolvedCaches.saToolChildAddedConn:Disconnect() end
+    end)
+    if not char then return end
+    for _, obj in ipairs(char:GetChildren()) do
+        if obj:IsA("Tool") then resolvedCaches.saWatchTool(obj) end
+    end
+    pcall(function()
+        resolvedCaches.saToolChildAddedConn = char.ChildAdded:Connect(function(obj)
+            if obj:IsA("Tool") then resolvedCaches.saWatchTool(obj) end
+        end)
+    end)
+end
+
+pcall(function()
+    resolvedCaches.saCharAddedConn = resolvedCaches.LocalPlayer.CharacterAdded:Connect(function(char)
+        task.defer(function() resolvedCaches.saWatchCharacter(char) end)
+    end)
+end)
+resolvedCaches.saWatchCharacter(resolvedCaches.LocalPlayer.Character)
+
 local function silentAimFinalDirection(origin, realDir, realMagnitude)
     -- Exact logic from the backup version.
     if math.random() * 100 > resolvedCaches.Config.SilentAim.HitChance then
@@ -4152,7 +4268,7 @@ resolvedCaches.oldMouseIndex = nil
 resolvedCaches.mouseHookOk= (not resolvedCaches.Config.SilentAim.StealthMode) and pcall(function()
     resolvedCaches.oldMouseIndex = hookmetamethod(resolvedCaches.LocalMouse, "__index", newcclosure(function(self, key)
         if resolvedCaches._adonisPassthrough then return resolvedCaches.oldMouseIndex(self, key) end
-        if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos and methodActive("MouseHit") and not checkcaller() then
+        if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos and methodActive("MouseHit") and not checkcaller() then
             if key == "Hit" then
                 if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
                     local aimPoint = resolvedCaches.silentLockPos
@@ -4294,6 +4410,11 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
 
     if typeof(self) ~= "Instance" then return resolvedCaches.Namecall(self, ...) end
 
+    -- Direct fire already sends redirected packets; never rewrite them twice.
+    if resolvedCaches.saFiring and (method == "FireServer" or method == "InvokeServer") then
+        return resolvedCaches.Namecall(self, ...)
+    end
+
     -- Anti-kick (unconditional, before any other logic)
     if method == "Kick" and self == resolvedCaches.LocalPlayer then return end
 
@@ -4337,7 +4458,7 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
     end
 
     -- Silent aim (exact backup logic)
-    if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+    if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
         if self == workspace then
             if method == "Raycast" and methodActive("Raycast") then
                 local args = { ... }
@@ -4451,7 +4572,7 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origRC
     local rcOk = pcall(function()
         origRC = hookfunction(workspace.Raycast, function(self, origin, direction, params)
-            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
                     local camPos = resolvedCaches.Camera.CFrame.Position
                     if (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
@@ -4470,7 +4591,7 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origFPOR
     pcall(function()
         origFPOR = hookfunction(workspace.FindPartOnRay, function(self, ray, ...)
-            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
+            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(ray) == "Ray" then
                     local camPos = resolvedCaches.Camera.CFrame.Position
                     if (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
@@ -5554,9 +5675,13 @@ resolvedCaches.SilentBox:AddToggle("SilentEnabled", {
     Text = "Enable Silent Aim", Default = resolvedCaches.Config.SilentAim.Enabled,
     Callback = function(v)
         resolvedCaches.Config.SilentAim.Enabled = v
-        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
+        sv({"SilentDirectFire","SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
         sr({"SilentKey","SilentCircleColor"}, v)
     end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentDirectFire", {
+    Text = "Direct Fire (Da Hood)", Default = resolvedCaches.Config.SilentAim.DirectFire,
+    Callback = function(v) resolvedCaches.Config.SilentAim.DirectFire = v end,
 })
 resolvedCaches.SilentBox:AddToggle("SilentAlwaysOn", {
     Text = "Always On (No Hold)", Default = resolvedCaches.Config.SilentAim.AlwaysOn,
@@ -5568,6 +5693,7 @@ resolvedCaches.SilentBox:AddButton({
         resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
         resolvedCaches.silentStickyState.target = nil
         resolvedCaches.fireHeld = false
+        resolvedCaches.saFiring = false
         resolvedCaches.Library:Notify("Silent aim state reset.", 2)
     end,
 })
@@ -6134,7 +6260,7 @@ task.defer(function()
     sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
     sr({"AimbotKey","AimbotCircleColor"}, resolvedCaches.Config.Aimbot.Enabled)
     sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
-    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
+    sv({"SilentDirectFire","SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
     sr({"SilentKey","SilentCircleColor"}, resolvedCaches.Config.SilentAim.Enabled)
     sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, resolvedCaches.Config.TargetInfo.Enabled)
     sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, resolvedCaches.Config.FakeLag.Enabled)
@@ -6329,16 +6455,35 @@ end)
 
 attachAura()
 
--- Set fireHeld briefly on mouse click so manual shots redirect without needing SilentKey held
+-- Fire the game's real shooting remote first; if that path is unavailable,
+-- fall back to the generic fireHeld redirect window for other games.
 resolvedCaches.LocalMouse.Button1Down:Connect(function()
-    if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos then
-        resolvedCaches.fireHeld = true
-        task.delay(0.25, function()
-            local fireOpt = Options and Options.SilentKey
-            if not (fireOpt and fireOpt:GetState()) then
-                resolvedCaches.fireHeld = false
-            end
-        end)
+    if not (resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos) then return end
+    if resolvedCaches.Config.SilentAim.DirectFire and resolvedCaches.saDirectFire() then return end
+
+    resolvedCaches.fireHeld = true
+    task.delay(0.25, function()
+        local fireOpt = Options and Options.SilentKey
+        if not (fireOpt and fireOpt:GetState()) then
+            resolvedCaches.fireHeld = false
+        end
+    end)
+end)
+
+-- Also honor a non-MB1 Fire Key. MB1 is already handled by Button1Down above.
+resolvedCaches.UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    local fireOpt = Options and Options.SilentKey
+    if not fireOpt or not fireOpt.Value or fireOpt.Value == "MB1" then return end
+    local key = fireOpt.Value
+    local pressed = false
+    if key == "MB2" then
+        pressed = input.UserInputType == Enum.UserInputType.MouseButton2
+    elseif input.UserInputType == Enum.UserInputType.Keyboard then
+        pressed = input.KeyCode.Name == key
+    end
+    if pressed and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos then
+        resolvedCaches.saDirectFire()
     end
 end)
 
@@ -6364,6 +6509,11 @@ local function Unload()
     pcall(function() resolvedCaches.auraCharConn:Disconnect() end)
     resolvedCaches.Camera.FieldOfView = resolvedCaches.originalFOV
     resolvedCaches.Config.SilentAim.Enabled = false
+    resolvedCaches.saFiring = false
+    pcall(function() if resolvedCaches.saCharAddedConn then resolvedCaches.saCharAddedConn:Disconnect() end end)
+    pcall(function() if resolvedCaches.saToolChildAddedConn then resolvedCaches.saToolChildAddedConn:Disconnect() end end)
+    for _, conn in pairs(resolvedCaches.saToolConns) do pcall(function() conn:Disconnect() end) end
+    resolvedCaches.saToolConns = {}
     restoreAutoRotate()
     if resolvedCaches.oldMouseIndex then
         pcall(function() hookmetamethod(resolvedCaches.LocalMouse, "__index", resolvedCaches.oldMouseIndex) end)

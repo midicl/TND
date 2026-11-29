@@ -2,6 +2,7 @@ local resolvedCaches = { texture = {}, aura = {}, hitfx = {}, killaura = {} }
 
 -- Startup marker: if this appears in the executor console, the script loaded.
 print("tnd.lol print test")
+print("TND SILENT FIX v5 - hard type guards + MB2 generic fallback")
 
 if getgenv().BrutalPvP_Unload then
     pcall(getgenv().BrutalPvP_Unload)
@@ -106,6 +107,12 @@ resolvedCaches.Camera= workspace.CurrentCamera
 
 resolvedCaches.cachedPlayers = resolvedCaches.Players:GetPlayers()
 resolvedCaches.LocalPlayer= resolvedCaches.Players.LocalPlayer
+
+task.defer(function()
+    pcall(function()
+        resolvedCaches.Library:Notify("TND Silent v5 loaded (guards + MB2 fallback)", 6)
+    end)
+end)
 
 -- resolvedCaches.charCache: captures character references via CharacterAdded before PeerBodies strips plr.Character
 resolvedCaches.charCache = {}
@@ -2025,9 +2032,20 @@ local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requir
     local aimCenter = center or getAimCenter()
     local best, bestPos, bestPart, bestDist =
         getClosestTarget(fovLimit, partName, requireVisible, aimCenter, useClosestPart)
-    -- Defensive guard: a non-numeric distance would otherwise throw on the
-    -- sticky margin below and abort Silent Aim entirely.
+    -- Defensive guard: if an older return order ever leaks through, bestDist
+    -- can be a Vector3. Recover it from bestPos when possible, then force a
+    -- numeric distance so the sticky margin can never throw.
+    if bestPos ~= nil and type(bestDist) ~= "number" and type(bestPos) == "number" then
+        bestDist, bestPos = bestPos, bestDist
+    end
     if type(bestDist) ~= "number" then bestDist = math.huge end
+    if bestPos ~= nil then
+        local okPos, kind = pcall(function() return typeof(bestPos) end)
+        if not okPos or kind ~= "Vector3" then
+            best, bestPos, bestPart, bestDist = nil, nil, nil, math.huge
+            state.target = nil
+        end
+    end
 
     if not stickyEnabled then
         state.target = nil
@@ -2137,7 +2155,18 @@ resolvedCaches.TI= {
 
 -- Built with Linoria Library primitives so the HUD follows the menu theme.
 local function ensureTargetInfoPanel()
-    if resolvedCaches.TI.frame then return end
+    local ti = resolvedCaches.TI
+    local complete = ti.frame and ti.image and ti.nameLabel and ti.healthLabel
+        and ti.healthNumberLabel and ti.distanceLabel and ti.visibleLabel
+        and ti.healthFill and ti.healthBg
+    if complete then return end
+
+    -- A partially created panel used to leave nil labels behind, which threw
+    -- "attempt to call a nil value" on the next render update. Rebuild it.
+    if ti.frame then pcall(function() ti.frame:Destroy() end) end
+    ti.frame, ti.image, ti.accent, ti.nameLabel = nil, nil, nil, nil
+    ti.healthLabel, ti.healthNumberLabel, ti.distanceLabel = nil, nil, nil
+    ti.visibleLabel, ti.healthBg, ti.healthFill, ti.cachedUserId = nil, nil, nil, nil
 
     local lib = resolvedCaches.Library
     local accent = lib.AccentColor or Color3.fromRGB(115, 138, 255)
@@ -2271,7 +2300,13 @@ local function updateTargetInfoPanel()
     end
 
     ensureTargetInfoPanel()
-    resolvedCaches.TI.frame.Visible = true
+    local ti = resolvedCaches.TI
+    if not (ti.frame and ti.image and ti.nameLabel and ti.healthLabel
+        and ti.healthNumberLabel and ti.distanceLabel and ti.visibleLabel
+        and ti.healthFill) then
+        return
+    end
+    ti.frame.Visible = true
 
     local char = getCharacterOf(plr)
     local hum = char and char:FindFirstChildOfClass("Humanoid", true)
@@ -4196,14 +4231,41 @@ local function updateSilentAim()
             .. " part=" .. tostring(part and part.Name or "none"), 0.5)
     end
 
+    -- Hard type guard. A misordered return from any targeting path used to put
+    -- an Instance in pos or a Vector3 in bestDist, which threw inside the
+    -- range check and killed the whole Silent Aim update.
+    if pos ~= nil then
+        local okPos, posKind = pcall(function() return typeof(pos) end)
+        if not okPos or posKind ~= "Vector3" then
+            resolvedCaches.saLog("BAD_POS", "invalid pos type=" .. tostring(posKind)
+                .. " target=" .. tostring(targetPlr and targetPlr.Name or "none")
+                .. " part=" .. tostring(part and part.Name or "none"), 0.5, true)
+            pos, part, targetPlr = nil, nil, nil
+            resolvedCaches.silentStickyState.target = nil
+        elseif part ~= nil then
+            local okPart, partKind = pcall(function() return typeof(part) end)
+            if not okPart or partKind ~= "Instance" then
+                resolvedCaches.saLog("BAD_PART", "invalid part type=" .. tostring(partKind), 0.5)
+                part = nil
+            end
+        end
+    end
+
     if pos then
         local char = resolvedCaches.LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
-        if hrp and (pos - hrp.Position).Magnitude > resolvedCaches.Config.SilentAim.Range then
-            resolvedCaches.saLog("RANGE", "target rejected: "
-                .. tostring(math.floor((pos - hrp.Position).Magnitude))
-                .. " > " .. tostring(resolvedCaches.Config.SilentAim.Range), 0.5)
-            pos, part, targetPlr = nil, nil, nil
+        if hrp then
+            local okRange, dist = pcall(function() return (pos - hrp.Position).Magnitude end)
+            if okRange and dist > resolvedCaches.Config.SilentAim.Range then
+                resolvedCaches.saLog("RANGE", "target rejected: "
+                    .. tostring(math.floor(dist))
+                    .. " > " .. tostring(resolvedCaches.Config.SilentAim.Range), 0.5)
+                pos, part, targetPlr = nil, nil, nil
+                resolvedCaches.silentStickyState.target = nil
+            elseif not okRange then
+                pos, part, targetPlr = nil, nil, nil
+                resolvedCaches.silentStickyState.target = nil
+            end
         end
     end
     resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = pos, part
@@ -4248,7 +4310,7 @@ function resolvedCaches.getMainEvent()
         return ev
     end
     resolvedCaches.dhMainEv = nil
-    resolvedCaches.saLog("REMOTE", "MainEvent not found in ReplicatedStorage", 2, true)
+    resolvedCaches.saLog("REMOTE", "MainEvent not found in ReplicatedStorage", 2)
     return nil
 end
 
@@ -4313,8 +4375,22 @@ function resolvedCaches.saDirectFire(source)
 
     local mainEv = resolvedCaches.getMainEvent()
     if not mainEv then
-        resolvedCaches.saLog("FIRE_FAIL", "aborted - no MainEvent available", 2)
-        return false
+        -- Games other than Da Hood have no MainEvent. The generic Mouse.Hit /
+        -- Raycast / RemoteArgs hooks are still active, so open the same short
+        -- redirect window MB1 already used instead of silently doing nothing.
+        resolvedCaches.saLog("FIRE_FALLBACK",
+            "no MainEvent - using generic Mouse.Hit/Raycast redirect", 2)
+        resolvedCaches.saFiring = false
+        resolvedCaches.fireHeld = true
+        registerShotAttempt()
+        task.delay(0.25, function()
+            local fireOpt = Options and Options.SilentKey
+            local keepHeld = (resolvedCaches.Config.SilentAim.Enabled
+                and resolvedCaches.Config.SilentAim.AlwaysOn)
+                or (fireOpt and fireOpt:GetState() or false)
+            if not keepHeld then resolvedCaches.fireHeld = false end
+        end)
+        return true
     end
 
     resolvedCaches.saLastDirectFire = now
@@ -4910,6 +4986,16 @@ local function armTeleportReinject()
     local ok, source = pcall(readfile, path)
     if not (ok and source and source ~= "") then
         pcall(function() resolvedCaches.Library:Notify("Auto Load: couldn't read the file at \"" .. tostring(path) .. "\"", 4) end)
+        return
+    end
+
+    -- Refuse to re-inject a stale cached copy. This is the most common reason
+    -- the Silent Aim fixes appear to "not apply" after a game change.
+    local MARKER = "TND SILENT FIX v5"
+    if not string.find(source, MARKER, 1, true) then
+        resolvedCaches.autoLoadSource = nil
+        pcall(function() resolvedCaches.Library:Notify(
+            "Auto Load: cached script is OLD (missing " .. MARKER .. "). Paste the fresh file into your executor workspace or turn Auto Load off.", 6) end)
         return
     end
 
@@ -6619,15 +6705,18 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     if resolvedCaches._renderFrame % 4 == 0 then
         safeStep("updateAuraFollow", updateAuraFollow)
-        -- Chams and the target-info panel are the heaviest GUI-side updates
-        -- (descendant scans + material writes + thumbnail reads). 15 Hz is
-        -- plenty here and cuts the menu/feature overhead substantially.
+        -- Chams is the heaviest GUI-side update (descendant scans + material
+        -- writes). 15 Hz is plenty and cuts menu/feature overhead.
         safeStep("updateChams", updateChams)
-        safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
         safeStep("updateWorld", updateWorld)
         safeStep("updateEmote", updateEmote)
         safeStep("updateTeleportSnapshot", updateTeleportSnapshot)
         safeStep("checkAutoLoadGameChange", resolvedCaches.checkAutoLoadGameChange)
+    end
+
+    if resolvedCaches._renderFrame % 8 == 0
+        and resolvedCaches.Config.TargetInfo.Enabled then
+        safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
     end
 end)
 

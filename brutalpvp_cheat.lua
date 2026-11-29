@@ -772,6 +772,7 @@ resolvedCaches.Config= {
         FOV                = 70,
         ForceThirdPerson   = false,
         ThirdPersonDistance= 3.5,
+        HideViewmodel      = true,
     },
     Crosshair = {
         Enabled      = false,
@@ -3064,20 +3065,116 @@ local function updateCameraFOV()
     end
 end
 
--- Some games hard-lock the camera into first person. Re-assert Custom/Follow
--- every frame and push the humanoid camera offset back so the view is usable.
+-- Some games hard-lock the camera into first person and hide the local body.
+-- Restore the body, hide the camera-attached viewmodel, then re-assert
+-- Custom/Follow after the game's own camera update so the lock cannot stick.
+local function isBodyPartName(name)
+    local n = tostring(name):lower()
+    return n:find("head", 1, true) or n:find("torso", 1, true)
+        or n:find("arm", 1, true) or n:find("hand", 1, true)
+        or n:find("leg", 1, true) or n:find("foot", 1, true)
+        or n:find("handle", 1, true)
+end
+
+local function restoreThirdPersonState(state)
+    if not state then return end
+    for inst, saved in next, state.viewParts or {} do
+        pcall(function()
+            if saved.transparency ~= nil then inst.Transparency = saved.transparency end
+            if saved.visible ~= nil then inst.Visible = saved.visible end
+            if saved.enabled ~= nil then inst.Enabled = saved.enabled end
+        end)
+    end
+    for inst, saved in next, state.charParts or {} do
+        pcall(function()
+            if saved.ltm ~= nil then inst.LocalTransparencyModifier = saved.ltm end
+            if saved.transparency ~= nil then inst.Transparency = saved.transparency end
+        end)
+    end
+    state.viewParts = nil
+    state.charParts = nil
+end
+
+local function captureThirdPersonState(char, state)
+    local now = tick()
+    if state.nextScan and now < state.nextScan then return end
+    state.nextScan = now + 0.2
+
+    local okCam, camParts = pcall(function() return resolvedCaches.Camera:GetDescendants() end)
+    if okCam then
+        for _, inst in ipairs(camParts) do
+            local renderable = inst:IsA("BasePart") or inst:IsA("GuiObject")
+                or inst:IsA("Beam") or inst:IsA("Trail")
+            if renderable and not state.viewParts[inst] then
+                local saved = {}
+                local okT, t = pcall(function() return inst.Transparency end)
+                if okT then saved.transparency = t end
+                local okV, v = pcall(function() return inst.Visible end)
+                if okV then saved.visible = v end
+                local okE, e = pcall(function() return inst.Enabled end)
+                if okE then saved.enabled = e end
+                state.viewParts[inst] = saved
+            end
+        end
+    end
+
+    if char then
+        local okChar, parts = pcall(function() return char:GetDescendants() end)
+        if okChar then
+            for _, inst in ipairs(parts) do
+                if inst:IsA("BasePart") and not state.charParts[inst] then
+                    local okL, ltm = pcall(function() return inst.LocalTransparencyModifier end)
+                    local okT, transparency = pcall(function() return inst.Transparency end)
+                    state.charParts[inst] = {
+                        ltm = okL and ltm or 0,
+                        transparency = okT and transparency or nil,
+                        body = isBodyPartName(inst.Name),
+                    }
+                end
+            end
+        end
+    end
+end
+
+local function applyThirdPersonVisibility(char, state, hideViewmodel)
+    for inst, saved in next, state.viewParts or {} do
+        if not inst.Parent then
+            state.viewParts[inst] = nil
+        elseif hideViewmodel then
+            if saved.transparency ~= nil then pcall(function() inst.Transparency = 1 end) end
+            if saved.visible ~= nil then pcall(function() inst.Visible = false end) end
+            if saved.enabled ~= nil then pcall(function() inst.Enabled = false end) end
+        end
+    end
+
+    for inst, saved in next, state.charParts or {} do
+        if not inst.Parent then
+            state.charParts[inst] = nil
+        else
+            pcall(function() inst.LocalTransparencyModifier = 0 end)
+            -- Games often make only the local body fully transparent to fake
+            -- first person. Bring those body parts back without touching
+            -- intentionally invisible helpers like HumanoidRootPart.
+            if saved.body and saved.transparency and saved.transparency >= 0.99 then
+                pcall(function() inst.Transparency = 0 end)
+            end
+        end
+    end
+end
+
 local function updateForceThirdPerson()
     local cfg = resolvedCaches.Config.Camera
     local char = resolvedCaches.LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local state = resolvedCaches._forceThird
 
     if not cfg.ForceThirdPerson then
-        local old = resolvedCaches._forceThird
-        if old and old.hum and old.hum.Parent then
+        restoreThirdPersonState(state)
+        if state and state.hum and state.hum.Parent then
             pcall(function()
-                old.hum.CameraOffset = old.offset
-                resolvedCaches.Camera.CameraType = old.cameraType
-                resolvedCaches.Camera.CameraSubject = old.subject
+                state.hum.CameraOffset = state.offset
+                resolvedCaches.Camera.CameraType = state.cameraType
+                resolvedCaches.Camera.CameraSubject = state.subject
             end)
         end
         resolvedCaches._forceThird = nil
@@ -3086,23 +3183,50 @@ local function updateForceThirdPerson()
 
     if not hum then return end
 
-    if not resolvedCaches._forceThird or resolvedCaches._forceThird.hum ~= hum then
+    if state and state.hum ~= hum then
+        restoreThirdPersonState(state)
+        pcall(function()
+            if state.hum and state.hum.Parent then
+                state.hum.CameraOffset = state.offset
+                resolvedCaches.Camera.CameraType = state.cameraType
+                resolvedCaches.Camera.CameraSubject = state.subject
+            end
+        end)
+        state = nil
+    end
+
+    if not state then
         local okType, cameraType = pcall(function() return resolvedCaches.Camera.CameraType end)
         local okSubject, subject = pcall(function() return resolvedCaches.Camera.CameraSubject end)
         local okOffset, offset = pcall(function() return hum.CameraOffset end)
-        resolvedCaches._forceThird = {
+        state = {
             hum = hum,
             cameraType = okType and cameraType or Enum.CameraType.Custom,
             subject = okSubject and subject or nil,
             offset = okOffset and offset or Vector3.new(0, 0, 0),
+            viewParts = setmetatable({}, { __mode = 'k' }),
+            charParts = setmetatable({}, { __mode = 'k' }),
+            nextScan = 0,
         }
+        resolvedCaches._forceThird = state
     end
 
+    local distance = cfg.ThirdPersonDistance
+    if type(distance) ~= "number" then distance = 3.5 end
+    distance = math.clamp(distance, 0.5, 12)
+
     pcall(function()
-        resolvedCaches.Camera.CameraType = Enum.CameraType.Custom
-        resolvedCaches.Camera.CameraSubject = hum
-        hum.CameraOffset = Vector3.new(0, 0, cfg.ThirdPersonDistance)
+        local cam = resolvedCaches.Camera
+        if cam.CameraType ~= Enum.CameraType.Custom then
+            cam.CameraType = Enum.CameraType.Custom
+        end
+        if cam.CameraSubject ~= hum then cam.CameraSubject = hum end
+        local wanted = Vector3.new(0, 0, distance)
+        if hum.CameraOffset ~= wanted then hum.CameraOffset = wanted end
     end)
+
+    captureThirdPersonState(char, state)
+    applyThirdPersonVisibility(char, state, cfg.HideViewmodel ~= false)
 end
 
 local function updateCameraStretch()
@@ -5956,7 +6080,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v20"
+    local MARKER = "TND SILENT FIX v21"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -6709,13 +6833,21 @@ resolvedCaches.CameraBox:AddToggle("CameraForceThirdPerson", {
     Text = "Force Third Person", Default = resolvedCaches.Config.Camera.ForceThirdPerson,
     Callback = function(v)
         resolvedCaches.Config.Camera.ForceThirdPerson = v
-        sv({"CameraThirdPersonDistance"}, v)
+        sv({"CameraThirdPersonDistance","CameraHideViewmodel"}, v)
+        pcall(updateForceThirdPerson)
     end,
 })
 resolvedCaches.CameraBox:AddSlider("CameraThirdPersonDistance", {
     Text = "Camera Distance", Default = resolvedCaches.Config.Camera.ThirdPersonDistance,
     Min = 0.5, Max = 12, Rounding = 1, Compact = true,
     Callback = function(v) resolvedCaches.Config.Camera.ThirdPersonDistance = v end,
+})
+resolvedCaches.CameraBox:AddToggle("CameraHideViewmodel", {
+    Text = "Hide First Person Hands", Default = resolvedCaches.Config.Camera.HideViewmodel,
+    Callback = function(v)
+        resolvedCaches.Config.Camera.HideViewmodel = v
+        pcall(updateForceThirdPerson)
+    end,
 })
 resolvedCaches.ARBox= resolvedCaches.Tabs.Visuals:AddLeftGroupbox("Aspect Ratio")
 resolvedCaches.ARBox:AddToggle("AREnabled", {
@@ -7816,7 +7948,6 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     safeStep("updateHeldKeys", updateHeldKeys)
     safeStep("updateCameraFOV", updateCameraFOV)
-    safeStep("updateForceThirdPerson", updateForceThirdPerson)
     safeStep("updateAimbot", updateAimbot)
     safeStep("updateSilentAim", updateSilentAim)
     -- Neither Look At Target wanted the rig this frame: give AutoRotate back.
@@ -7862,6 +7993,11 @@ end)
 
 resolvedCaches.RunService:BindToRenderStep(resolvedCaches.ANTIAIM_STEP_NAME, Enum.RenderPriority.Character.Value, function()
     safeStep("updateAntiAim", updateAntiAim)
+end)
+-- Run after the game's camera code so first-person locks cannot overwrite it.
+resolvedCaches.FORCE_THIRD_STEP_NAME = "BrutalPvP_ForceThirdPerson"
+resolvedCaches.RunService:BindToRenderStep(resolvedCaches.FORCE_THIRD_STEP_NAME, Enum.RenderPriority.Last.Value, function()
+    safeStep("updateForceThirdPerson", updateForceThirdPerson)
 end)
 resolvedCaches.loadLog("render loop + anti-aim bound")
 
@@ -7959,8 +8095,15 @@ local function Unload()
     if resolvedCaches.targetTracerDot then resolvedCaches.targetTracerDot:Remove() end
     for _, l in pairs(resolvedCaches.crosshairLines) do pcall(function() l:Remove() end) end
     if resolvedCaches.crosshairLabel then pcall(function() resolvedCaches.crosshairLabel:Remove() end) end
+    resolvedCaches.Config.Camera.ForceThirdPerson = false
+    pcall(updateForceThirdPerson)
     pcall(function() resolvedCaches.mainRenderConn:Disconnect() end)
     pcall(function() resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.ANTIAIM_STEP_NAME) end)
+    pcall(function()
+        if resolvedCaches.FORCE_THIRD_STEP_NAME then
+            resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.FORCE_THIRD_STEP_NAME)
+        end
+    end)
     pcall(function() if resolvedCaches._windowDragHandle then resolvedCaches._windowDragHandle:Destroy() end end)
     pcall(function() if resolvedCaches._windowDragMoveConn then resolvedCaches._windowDragMoveConn:Disconnect() end end)
     pcall(function() if resolvedCaches._windowDragEndConn then resolvedCaches._windowDragEndConn:Disconnect() end end)

@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v15 | guarded config callbacks, crosshair aim center, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v16 | guarded Linoria layout callbacks, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -31,7 +31,75 @@ resolvedCaches.loadLog("input mode: " .. (resolvedCaches.isMobile and "touch/mob
 -- before loadstring, then inject touch-state helpers at the top of the chunk.
 resolvedCaches.loadLibrarySource = function()
     local src = game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/Library.lua")
-    if not resolvedCaches.isMobile or type(src) ~= "string" then return src end
+    if type(src) ~= "string" then return src end
+
+    -- Linoria's AbsoluteContentSize handlers set the very size that fires the
+    -- signal. On some executors that recurses immediately and produces
+    -- "C stack overflow" during startup. Plain-string replacement avoids Lua
+    -- pattern escaping, and the weak-key table never touches Instance fields.
+    local function replaceOnce(text, old, new)
+        local a, b = string.find(text, old, 1, true)
+        if not a then return text end
+        return string.sub(text, 1, a - 1) .. new .. string.sub(text, b + 1)
+    end
+
+    src = replaceOnce(src, "local Library = {",
+        "local TND_LayoutBusy = setmetatable({}, { __mode = 'k' })\nlocal Library = {")
+
+    -- The same function is also called directly via task.spawn, so guard the
+    -- body itself; otherwise that entry path bypasses the signal guard below.
+    src = replaceOnce(src,
+        [[local function updateMenuSize()
+                local menuWidth = 60
+                for i, label in next, ContextMenu.Inner:GetChildren() do
+                    if label:IsA('TextLabel') then
+                        menuWidth = math.max(menuWidth, label.TextBounds.X)
+                    end
+                end
+
+                ContextMenu.Container.Size = UDim2.fromOffset(
+                    menuWidth + 8,
+                    ContextMenu.Inner.Layout.AbsoluteContentSize.Y + 4
+                )
+            end]],
+        [[local function updateMenuSize()
+                if TND_LayoutBusy.ContextMenuUpdate then return end
+                TND_LayoutBusy.ContextMenuUpdate = true
+                local menuWidth = 60
+                for i, label in next, ContextMenu.Inner:GetChildren() do
+                    if label:IsA('TextLabel') then
+                        menuWidth = math.max(menuWidth, label.TextBounds.X)
+                    end
+                end
+
+                ContextMenu.Container.Size = UDim2.fromOffset(
+                    menuWidth + 8,
+                    ContextMenu.Inner.Layout.AbsoluteContentSize.Y + 4
+                )
+                TND_LayoutBusy.ContextMenuUpdate = false
+            end]])
+
+    src = replaceOnce(src,
+        "ContextMenu.Inner.Layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(updateMenuSize)",
+        [[ContextMenu.Inner.Layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+                if TND_LayoutBusy[ContextMenu] then return end
+                TND_LayoutBusy[ContextMenu] = true
+                updateMenuSize()
+                TND_LayoutBusy[ContextMenu] = false
+            end)]])
+
+    src = replaceOnce(src,
+        [[Side:WaitForChild('UIListLayout'):GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+                Side.CanvasSize = UDim2.fromOffset(0, Side.UIListLayout.AbsoluteContentSize.Y);
+            end);]],
+        [[Side:WaitForChild('UIListLayout'):GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+                if TND_LayoutBusy[Side] then return end
+                TND_LayoutBusy[Side] = true
+                Side.CanvasSize = UDim2.fromOffset(0, Side.UIListLayout.AbsoluteContentSize.Y)
+                TND_LayoutBusy[Side] = false
+            end);]])
+
+    if not resolvedCaches.isMobile then return src end
 
     src = string.gsub(src, "Input%.UserInputType == Enum%.UserInputType%.MouseButton1", "isClickInput(Input)")
     src = string.gsub(src, "Input%.UserInputType ~= Enum%.UserInputType%.MouseButton1", "not isClickInput(Input)")
@@ -5559,7 +5627,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v15"
+    local MARKER = "TND SILENT FIX v16"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(

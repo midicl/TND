@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v7 | built-in fire, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v8 | built-in fire, no debug logs, mobile drag handle")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -43,6 +43,86 @@ resolvedCaches.loadLibrarySource = function()
     -- no-op drawing object and stop hiding the system cursor.
     src = string.gsub(src, "Drawing%.new%('Triangle'%)", "fakeDrawing()")
     src = string.gsub(src, "InputService%.MouseIconEnabled = false;", "-- touch UI: leave cursor state alone")
+
+    -- Linoria's MakeDraggable is mouse-only. Replace it before CreateWindow is
+    -- called with a version that handles Touch as well as MouseButton1 and
+    -- divides finger movement by the mobile UIScale.
+    local dragPatch = [[
+function Library:MakeDraggable(Instance, Cutoff)
+    Instance.Active = true
+
+    Instance.InputBegan:Connect(function(Input)
+        if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local ObjPos = Vector2.new(
+                Mouse.X - Instance.AbsolutePosition.X,
+                Mouse.Y - Instance.AbsolutePosition.Y
+            )
+
+            if ObjPos.Y > (Cutoff or 40) then
+                return
+            end
+
+            while InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) do
+                Instance.Position = UDim2.new(
+                    0,
+                    Mouse.X - ObjPos.X + (Instance.Size.X.Offset * Instance.AnchorPoint.X),
+                    0,
+                    Mouse.Y - ObjPos.Y + (Instance.Size.Y.Offset * Instance.AnchorPoint.Y)
+                )
+
+                RenderStepped:Wait()
+            end
+        elseif Input.UserInputType == Enum.UserInputType.Touch then
+            local pointer = Input.Position or Vector2.new(0, 0)
+
+            local scale = 1
+            pcall(function()
+                local s = Instance:FindFirstChildOfClass("UIScale")
+                if s then scale = s.Scale or 1 end
+            end)
+            if scale <= 0 then scale = 1 end
+
+            -- Cutoff is in unscaled menu units; convert to screen pixels and
+            -- give fingers a bigger target than a mouse cursor.
+            local cutoff = (Cutoff or 25) * scale * 1.8
+            if pointer.Y - Instance.AbsolutePosition.Y > cutoff then
+                return
+            end
+
+            local dragStart = Vector2.new(pointer.X, pointer.Y)
+            local startPos = Instance.Position
+            local activeInput = Input
+
+            local function apply(newPos)
+                local dx = (newPos.X - dragStart.X) / scale
+                local dy = (newPos.Y - dragStart.Y) / scale
+                Instance.Position = UDim2.new(
+                    startPos.X.Scale, startPos.X.Offset + dx,
+                    startPos.Y.Scale, startPos.Y.Offset + dy
+                )
+            end
+
+            local changedConn, endedConn
+            pcall(function()
+                changedConn = Input.Changed:Connect(function(prop)
+                    if prop == "Position" then apply(Input.Position) end
+                end)
+                endedConn = Input.Ended:Connect(function() activeInput = nil end)
+            end)
+
+            while activeInput and Input.UserInputState ~= Enum.UserInputState.End do
+                RenderStepped:Wait()
+                if activeInput then apply(Input.Position) end
+            end
+
+            pcall(function() if changedConn then changedConn:Disconnect() end end)
+            pcall(function() if endedConn then endedConn:Disconnect() end end)
+        end
+    end)
+end
+
+]]
+    src = string.gsub(src, "function Library:CreateWindow", dragPatch .. "\nfunction Library:CreateWindow", 1)
 
     local patch = [[
     local touchHeld = false
@@ -104,7 +184,8 @@ resolvedCaches.loadLibrarySource = function()
 end
 
 resolvedCaches.Library= loadstring(resolvedCaches.loadLibrarySource())()
-resolvedCaches.loadLog("Linoria Library loaded")
+resolvedCaches.loadLog("Linoria Library loaded"
+    .. (resolvedCaches.isMobile and " (touch drag patch applied)" or ""))
 resolvedCaches.ThemeManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua"))()
 resolvedCaches.SaveManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua"))()
 resolvedCaches.loadLog("ThemeManager + SaveManager loaded")
@@ -4986,7 +5067,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v7"
+    local MARKER = "TND SILENT FIX v8"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -5164,6 +5245,76 @@ if resolvedCaches.isMobile then
             applyMobileScale()
             pcall(function()
                 workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyMobileScale)
+            end)
+
+            -- Dedicated transparent drag strip across the title bar. Touch
+            -- InputBegan on Linoria's Outer is unreliable in some executors,
+            -- so this Active handle is the primary mobile drag target.
+            local function currentMenuScale()
+                local s = holder:FindFirstChildOfClass("UIScale")
+                return s and s.Scale or 1
+            end
+
+            local dragState = nil
+
+            local function beginWindowDrag(input)
+                if input.UserInputType ~= Enum.UserInputType.Touch
+                    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+                if not input.Position then return end
+                local sc = currentMenuScale()
+                if sc <= 0 then sc = 1 end
+                dragState = {
+                    input = input,
+                    start = Vector2.new(input.Position.X, input.Position.Y),
+                    startPos = holder.Position,
+                    scale = sc,
+                }
+            end
+
+            local function applyWindowDrag(point)
+                if not dragState or not point then return end
+                local sc = dragState.scale or 1
+                local dx = (point.X - dragState.start.X) / sc
+                local dy = (point.Y - dragState.start.Y) / sc
+                local p = dragState.startPos
+                holder.Position = UDim2.new(p.X.Scale, p.X.Offset + dx, p.Y.Scale, p.Y.Offset + dy)
+            end
+
+            local function endWindowDrag(input)
+                if not dragState then return end
+                if input and input ~= dragState.input then return end
+                dragState = nil
+            end
+
+            local handle = Instance.new("Frame")
+            handle.Name = "TND_MobileDragHandle"
+            handle.BackgroundTransparency = 1
+            handle.BorderSizePixel = 0
+            handle.Position = UDim2.new(0, 0, 0, 0)
+            handle.Size = UDim2.new(1, 0, 0, 30)
+            handle.ZIndex = 1000
+            handle.Active = true
+            handle.Visible = true
+            handle.Parent = holder
+            resolvedCaches._windowDragHandle = handle
+
+            handle.InputBegan:Connect(beginWindowDrag)
+            handle.InputChanged:Connect(function(input)
+                if not dragState then return end
+                if input ~= dragState.input and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+                if input.Position then
+                    applyWindowDrag(Vector2.new(input.Position.X, input.Position.Y))
+                end
+            end)
+            handle.InputEnded:Connect(endWindowDrag)
+
+            resolvedCaches._windowDragMoveConn = resolvedCaches.UserInputService.TouchMoved:Connect(function(touch)
+                if dragState then
+                    applyWindowDrag(Vector2.new(touch.Position.X, touch.Position.Y))
+                end
+            end)
+            resolvedCaches._windowDragEndConn = resolvedCaches.UserInputService.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Touch then endWindowDrag(input) end
             end)
         end
 
@@ -6634,7 +6785,7 @@ if resolvedCaches.isMobile then
         btn.MouseButton1Click:Connect(toggleMenu)
         if btn.TouchTap then btn.TouchTap:Connect(toggleMenu) end
     end)
-    resolvedCaches.loadLog("mobile floating TND button + drag ready")
+    resolvedCaches.loadLog("mobile floating TND button + menu drag handle ready")
 end
 
 armTeleportReinject()
@@ -6805,6 +6956,12 @@ local function Unload()
     if resolvedCaches.crosshairLabel then pcall(function() resolvedCaches.crosshairLabel:Remove() end) end
     pcall(function() resolvedCaches.mainRenderConn:Disconnect() end)
     pcall(function() resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.ANTIAIM_STEP_NAME) end)
+    pcall(function() if resolvedCaches._windowDragHandle then resolvedCaches._windowDragHandle:Destroy() end end)
+    pcall(function() if resolvedCaches._windowDragMoveConn then resolvedCaches._windowDragMoveConn:Disconnect() end end)
+    pcall(function() if resolvedCaches._windowDragEndConn then resolvedCaches._windowDragEndConn:Disconnect() end end)
+    resolvedCaches._windowDragHandle = nil
+    resolvedCaches._windowDragMoveConn = nil
+    resolvedCaches._windowDragEndConn = nil
     pcall(function() resolvedCaches.Library:Unload() end)
     pcall(function() if resolvedCaches.mobileGui then resolvedCaches.mobileGui:Destroy() end end)
 end

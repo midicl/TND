@@ -2064,7 +2064,7 @@ function resolvedCaches.displayCombatTarget(useCombatLock)
     end
 
     if silent.Enabled then
-        local useCP = silent.UseClosestPart or silent.TargetPart == "Closest"
+        local useCP = silent.UseClosestPart
         local plr, pos, part = getClosestTarget(
             silent.FOV, silent.TargetPart, silent.VisibleCheck,
             resolvedCaches.getMousePos(), useCP
@@ -3932,19 +3932,19 @@ local function updateCrosshair()
 end
 
 local function updateSilentAim()
+    -- Restored from the original backup version.
     if not resolvedCaches.Config.SilentAim.Enabled then
         resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
         resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, nil, nil, nil)
         return
     end
 
-    -- Always pick a target so silentLockPos is ready before the shot fires
-    local mouseCenter = resolvedCaches.getMousePos()
+    -- Old version used LocalMouse.X/Y and only UseClosestPart for closest-part
+    -- mode. "Closest" in the dropdown is no longer part of this subsystem.
+    local mouseCenter = Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
     local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
-        or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
     local targetPlr, pos, part
     if useCP then
-        -- Closest-part mode: always pick the body part nearest the cursor, no sticky
         targetPlr, pos, part = getClosestTarget(
             resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
             resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, true
@@ -3953,7 +3953,7 @@ local function updateSilentAim()
     else
         targetPlr, pos, part = pickOrKeepTarget(
             resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
-            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, useCP
+            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter
         )
     end
 
@@ -3967,19 +3967,18 @@ local function updateSilentAim()
     resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = pos, part
     resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, targetPlr, pos, part)
 
-    -- Same rig rotation as Aimbot's Look At Target. No camera write, so
-    -- firing (including right click as the fire key) never locks the view.
-    if resolvedCaches.Config.SilentAim.LookAtTarget and resolvedCaches.silentLockPos then
-        resolvedCaches.faceRig(resolvedCaches.silentLockPos)
+    -- Original camera rotation behavior from the backup.
+    if resolvedCaches.Config.SilentAim.LookAtTarget and resolvedCaches.silentLockPos and resolvedCaches.fireHeld then
+        resolvedCaches.Camera.CFrame = CFrame.new(resolvedCaches.Camera.CFrame.Position, resolvedCaches.silentLockPos)
     end
 end
 
 local function silentAimFinalDirection(origin, realDir, realMagnitude)
+    -- Exact logic from the backup version.
     if math.random() * 100 > resolvedCaches.Config.SilentAim.HitChance then
         return nil
     end
 
-    local magnitude = (type(realMagnitude) == "number" and realMagnitude > 0) and realMagnitude or 1
     local aimPoint = resolvedCaches.silentLockPos
     if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
         local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
@@ -3994,11 +3993,7 @@ local function silentAimFinalDirection(origin, realDir, realMagnitude)
 
     local blend = math.clamp(resolvedCaches.Config.SilentAim.Smoothness / 100, 0, 1)
     local finalDir = (blend > 0) and realDir:Lerp(idealDir, 1 - blend) or idealDir
-    -- Never hand a zero-length direction to a raycast/gun remote.
-    if finalDir.Magnitude < 0.0001 then
-        finalDir = (realDir.Magnitude > 0.0001) and realDir or idealDir
-    end
-    return finalDir.Unit * magnitude
+    return finalDir.Unit * realMagnitude
 end
 
 local function methodActive(name)
@@ -4337,22 +4332,20 @@ task.defer(function()
 end)
 
 if resolvedCaches.Config.SilentAim.StealthMode then
+    -- Restored verbatim from the backup's stealth-mode hooks.
     local origRC
     local rcOk = pcall(function()
         origRC = hookfunction(workspace.Raycast, function(self, origin, direction, params)
             if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
-                pcall(function()
-                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                        local camPos = resolvedCaches.Camera.CFrame.Position
-                        if (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
-                            local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
-                            if newDir then direction = newDir end
-                        end
+                if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                    local camPos = resolvedCaches.Camera.CFrame.Position
+                    if (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                        local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
+                        if newDir then direction = newDir end
                     end
-                end)
+                end
             end
-            local wp = resolvedCaches.wallbang.params()
-            return origRC(self, origin, direction, wp or params)
+            return origRC(self, origin, direction, params)
         end)
     end)
     if rcOk then
@@ -4363,20 +4356,13 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     pcall(function()
         origFPOR = hookfunction(workspace.FindPartOnRay, function(self, ray, ...)
             if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
-                pcall(function()
-                    if typeof(ray) == "Ray" then
-                        local camPos = resolvedCaches.Camera.CFrame.Position
-                        if (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
-                            local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
-                            if newDir then ray = Ray.new(ray.Origin, newDir) end
-                        end
+                if typeof(ray) == "Ray" then
+                    local camPos = resolvedCaches.Camera.CFrame.Position
+                    if (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                        local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
+                        if newDir then ray = Ray.new(ray.Origin, newDir) end
                     end
-                end)
-            end
-            if resolvedCaches.Config.SilentAim.Wallbang then
-                local results = table.pack(pcall(origFPOR, self, ray, ...))
-                if results[1] then resolvedCaches.wallbang.apply(results) end
-                return unpack(results, 2, results.n)
+                end
             end
             return origFPOR(self, ray, ...)
         end)
@@ -5453,7 +5439,7 @@ resolvedCaches.SilentBox:AddToggle("SilentEnabled", {
     Text = "Enable Silent Aim", Default = resolvedCaches.Config.SilentAim.Enabled,
     Callback = function(v)
         resolvedCaches.Config.SilentAim.Enabled = v
-        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
+        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
         sr({"SilentKey","SilentCircleColor"}, v)
     end,
 })
@@ -5488,13 +5474,13 @@ resolvedCaches.SilentBox:AddToggle("SilentStickyAim", {
     Callback = function(v) resolvedCaches.Config.SilentAim.StickyAim = v; resolvedCaches.silentStickyState.target = nil end,
 })
 resolvedCaches.SilentBox:AddDropdown("SilentTargetPart", {
-    Values = { "Head", "HumanoidRootPart", "Torso", "Closest" }, Default = 1,
+    Values = { "Head", "HumanoidRootPart", "Torso" }, Default = 1,
     Text = "Target Part",
-    Callback = function(v)
-        resolvedCaches.Config.SilentAim.TargetPart = v
-        resolvedCaches.Config.SilentAim.UseClosestPart = (v == "Closest")
-        resolvedCaches.silentStickyState.target = nil
-    end,
+    Callback = function(v) resolvedCaches.Config.SilentAim.TargetPart = v end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentUseClosestPart", {
+    Text = "Closest Part To Cursor", Default = resolvedCaches.Config.SilentAim.UseClosestPart,
+    Callback = function(v) resolvedCaches.Config.SilentAim.UseClosestPart = v; resolvedCaches.silentStickyState.target = nil end,
 })
 resolvedCaches.SilentBox:AddDropdown("SilentMethod", {
 
@@ -6033,7 +6019,7 @@ task.defer(function()
     sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
     sr({"AimbotKey","AimbotCircleColor"}, resolvedCaches.Config.Aimbot.Enabled)
     sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
-    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
+    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
     sr({"SilentKey","SilentCircleColor"}, resolvedCaches.Config.SilentAim.Enabled)
     sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, resolvedCaches.Config.TargetInfo.Enabled)
     sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, resolvedCaches.Config.FakeLag.Enabled)

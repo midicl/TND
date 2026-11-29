@@ -2016,13 +2016,18 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center, useC
         end
     end
 
-    return best, bestPos, bestPart
+    -- Fourth value is the numeric FOV distance. pickOrKeepTarget needs it for
+    -- the sticky-aim margin; without it, bestDist was actually bestPos (Vector3).
+    return best, bestPos, bestPart, bestDist
 end
 
 local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requireVisible, center, useClosestPart)
     local aimCenter = center or getAimCenter()
-    local best, bestDist, bestPos, bestPart =
+    local best, bestPos, bestPart, bestDist =
         getClosestTarget(fovLimit, partName, requireVisible, aimCenter, useClosestPart)
+    -- Defensive guard: a non-numeric distance would otherwise throw on the
+    -- sticky margin below and abort Silent Aim entirely.
+    if type(bestDist) ~= "number" then bestDist = math.huge end
 
     if not stickyEnabled then
         state.target = nil

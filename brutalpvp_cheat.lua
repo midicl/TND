@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v16 | guarded Linoria layout callbacks, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v17 | GUI namecalls bypass hooks, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -876,6 +876,7 @@ resolvedCaches.aimbotTarget = { plr = nil, pos = nil, part = nil }
 resolvedCaches.silentTarget = { plr = nil, pos = nil, part = nil }
 resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
 resolvedCaches._internalRay = false
+resolvedCaches._internalMouseHit = false
 resolvedCaches.champCache= {}
 resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
 resolvedCaches.detectedGame= "Unknown"
@@ -5132,7 +5133,16 @@ resolvedCaches.oldMouseIndex = nil
 resolvedCaches.mouseHookOk= (not resolvedCaches.Config.SilentAim.StealthMode) and pcall(function()
     resolvedCaches.oldMouseIndex = hookmetamethod(resolvedCaches.LocalMouse, "__index", newcclosure(function(self, key)
         if resolvedCaches._adonisPassthrough then return resolvedCaches.oldMouseIndex(self, key) end
-        if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos and methodActive("MouseHit") and not checkcaller() then
+        -- Linoria reads Mouse.X/Y constantly while building/reloading the UI.
+        -- Filter by key first so no targeting/checkcaller work runs on those
+        -- reads; checkcaller() itself overflowed on some executors.
+        if key ~= "Hit" and key ~= "Target" then
+            return resolvedCaches.oldMouseIndex(self, key)
+        end
+        if resolvedCaches._internalMouseHit then
+            return resolvedCaches.oldMouseIndex(self, key)
+        end
+        if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos and methodActive("MouseHit") then
             if key == "Hit" then
                 if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
                     local aimPoint = resolvedCaches.silentLockPos
@@ -5218,9 +5228,11 @@ resolvedCaches.LEGACY_RAY_METHODS= {
 }
 
 local function tryMagicBulletRewrite(args)
-    -- Exact backup logic. checkcaller() is true inside our own namecall hook,
-    -- so LocalMouse.Hit here is the real, unhooked mouse position.
+    -- Read the real, unhooked mouse position. checkcaller() overflowed on some
+    -- executors, so a plain internal flag marks our own read instead.
+    resolvedCaches._internalMouseHit = true
     local okHit, hit = pcall(function() return resolvedCaches.LocalMouse.Hit end)
+    resolvedCaches._internalMouseHit = false
     if not (okHit and hit) then return false end
     local mouseHit = hit.Position
 
@@ -5257,7 +5269,25 @@ end
 
 resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
     local method = getnamecallmethod()
-    local caller = getcallingscript and getcallingscript()
+
+    -- Linoria/SaveManager replay calls :Connect, :SetValue, :Display, etc.
+    -- while this hook is active. On some executors getcallingscript() itself
+    -- re-enters __namecall and blows the C stack. Only gameplay calls need the
+    -- hook at all, so everything else passes straight through immediately.
+    local wantsCaller = resolvedCaches.protected[method] ~= nil
+        or method == "FireServer" or method == "InvokeServer"
+    local isRay = self == workspace
+        and (method == "Raycast" or resolvedCaches.LEGACY_RAY_METHODS[method] == true)
+    local isGameplay = wantsCaller or isRay
+        or method == "Kick" or method == "TakeDamage"
+
+    if not isGameplay then
+        return resolvedCaches.Namecall(self, ...)
+    end
+
+    if typeof(self) ~= "Instance" then return resolvedCaches.Namecall(self, ...) end
+
+    local caller = wantsCaller and getcallingscript and getcallingscript() or nil
 
     -- Adonis detection probe: return nil and trust this caller for 15s
     if resolvedCaches.protected[method] then
@@ -5274,14 +5304,11 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
         end
     end
 
-    if typeof(self) ~= "Instance" then return resolvedCaches.Namecall(self, ...) end
-
     -- Direct fire already sends redirected packets; never rewrite them twice.
     -- Jailbird's native fire call must never be skipped here.
     if resolvedCaches.saFiring and not resolvedCaches.isJailbird()
         and (method == "FireServer" or method == "InvokeServer") then
-        resolvedCaches.saLog("NAMECALL_SKIP", method .. " on " .. tostring(self:GetFullName())
-            .. " passed through during saFiring", 1)
+        resolvedCaches.saLog("NAMECALL_SKIP", method .. " passed through during saFiring", 1)
         return resolvedCaches.Namecall(self, ...)
     end
 
@@ -5370,8 +5397,7 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
             if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
                 local args = { ... }
                 if tryMagicBulletRewrite(args) then
-                    resolvedCaches.saLog("REMOTE_REWRITE", "FireServer args rewritten on "
-                        .. tostring(self:GetFullName()), 1)
+                    resolvedCaches.saLog("REMOTE_REWRITE", "FireServer args rewritten", 1)
                     return resolvedCaches.Namecall(self, unpack(args))
                 end
             end
@@ -5627,7 +5653,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v16"
+    local MARKER = "TND SILENT FIX v17"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(

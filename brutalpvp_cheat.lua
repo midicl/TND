@@ -969,6 +969,7 @@ resolvedCaches.fireHeld= false
 resolvedCaches._normalTriggerFiring= false
 resolvedCaches.triggerLastFire= 0
 resolvedCaches.silentTriggerLastFire= 0
+resolvedCaches._triggerMouseCenter= nil
 resolvedCaches.fovCircle= nil
 resolvedCaches.aimStickyState= { target = nil }
 resolvedCaches.silentStickyState= { target = nil }
@@ -5328,7 +5329,9 @@ local function updateSilentAim()
 
     -- Use the newer targeting fixes: live cursor position and shared
     -- closest-part / sticky helpers, so HUD, tracer and crosshair agree.
-    local mouseCenter = resolvedCaches.getSilentAimCenter()
+    -- Trigger bots pass the live mouse position so their shot matches the
+    -- cursor even when shift-lock makes normal Silent Aim use screen center.
+    local mouseCenter = resolvedCaches._triggerMouseCenter or resolvedCaches.getSilentAimCenter()
     local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
         or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
     local targetPlr, pos, part
@@ -5633,43 +5636,76 @@ local function getEquippedTool()
     return nil
 end
 
--- Normal Trigger Bot uses the game's own tool activation path, so the shot is
--- not redirected by Silent Aim. Silent Trigger Bot uses saDirectFire instead.
+-- Always read the real Roblox Mouse object first. UIS:GetMouseLocation can sit
+-- at the viewport center while shift-lock is active, which made the trigger
+-- bot aim at the middle of the screen instead of the player's cursor.
+local function getTriggerMousePos()
+    local ok, x, y = pcall(function()
+        return resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y
+    end)
+    if ok and type(x) == "number" and type(y) == "number" then
+        return Vector2.new(x, y)
+    end
+    return resolvedCaches.getMousePos()
+end
+
+-- Fire an actual left mouse press. The executor helpers are tried first,
+-- then a real MB1 signal, then VirtualInputManager. Tool:Activate is only a
+-- fallback for games that ignore mouse input entirely.
+local function fireTriggerMouse(clickPos, tool)
+    resolvedCaches._normalTriggerFiring = true
+    local fired = false
+
+    if type(mouse1press) == "function" and type(mouse1release) == "function" then
+        fired = pcall(function()
+            mouse1press()
+            mouse1release()
+        end)
+    elseif type(mouse1click) == "function" then
+        fired = pcall(mouse1click)
+    elseif type(firesignal) == "function" then
+        fired = pcall(function()
+            firesignal(resolvedCaches.LocalMouse.Button1Down)
+        end)
+    else
+        fired = pcall(function()
+            local vim = game:GetService("VirtualInputManager")
+            vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, true, game, 1)
+            vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, false, game, 1)
+        end)
+    end
+
+    if not fired and tool then
+        fired = pcall(function() tool:Activate() end)
+    end
+
+    resolvedCaches._normalTriggerFiring = false
+    return fired
+end
+
+-- Both trigger bots scan from the live mouse position. Normal uses an actual
+-- MB1 click; Silent uses the Silent Aim target/fire path with the same cursor.
 local function updateTriggerBots()
     if resolvedCaches.menuIsOpen() then return end
     local now = tick()
+    local center = getTriggerMousePos()
 
     local normal = resolvedCaches.Config.TriggerBot
     if normal.Enabled and now - resolvedCaches.triggerLastFire >= (normal.Delay or 0.12) then
-        local center = getAimCenter()
         local _, pos = getClosestTarget(
             normal.FOV or 24, "Head", normal.VisibleCheck ~= false, center, true
         )
         if pos then
             resolvedCaches.triggerLastFire = now
-            local tool = getEquippedTool()
-            resolvedCaches._normalTriggerFiring = true
-            local fired = false
-            if tool then
-                fired = pcall(function() tool:Activate() end)
-            else
-                -- Games without a Tool gun still listen for a real MB1 press.
-                local clickPos = resolvedCaches.getMousePos()
-                fired = pcall(function()
-                    local vim = game:GetService("VirtualInputManager")
-                    vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, true, game, 0)
-                    vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, false, game, 0)
-                end)
+            if fireTriggerMouse(center, getEquippedTool()) then
+                registerShotAttempt()
             end
-            resolvedCaches._normalTriggerFiring = false
-            if fired then registerShotAttempt() end
         end
     end
 
     local silent = resolvedCaches.Config.SilentTriggerBot
     if silent.Enabled and resolvedCaches.Config.SilentAim.Enabled
         and now - resolvedCaches.silentTriggerLastFire >= (silent.Delay or 0.12) then
-        local center = resolvedCaches.getSilentAimCenter()
         local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
             or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
         local _, pos = getClosestTarget(
@@ -5678,8 +5714,9 @@ local function updateTriggerBots()
         )
         if pos then
             resolvedCaches.silentTriggerLastFire = now
-            updateSilentAim()
-            resolvedCaches.saDirectFire("silent-trigger")
+            resolvedCaches._triggerMouseCenter = center
+            pcall(function() resolvedCaches.saDirectFire("silent-trigger") end)
+            resolvedCaches._triggerMouseCenter = nil
         end
     end
 end
@@ -6279,7 +6316,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v23"
+    local MARKER = "TND SILENT FIX v24"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -7496,7 +7533,7 @@ resolvedCaches.LabelRefs.SilentFillGradientColor:AddColorPicker("SilentFillGradi
 
 resolvedCaches.TriggerBox = resolvedCaches.Tabs.Combat:AddRightGroupbox("Trigger Bot")
 resolvedCaches.TriggerBox:AddToggle("TriggerEnabled", {
-    Text = "Normal Trigger Bot", Default = resolvedCaches.Config.TriggerBot.Enabled,
+    Text = "Trigger Bot (Mouse MB1)", Default = resolvedCaches.Config.TriggerBot.Enabled,
     Callback = function(v)
         resolvedCaches.Config.TriggerBot.Enabled = v
         sv({"TriggerDelay","TriggerFOV","TriggerVisibleCheck"}, v)
@@ -7517,7 +7554,7 @@ resolvedCaches.TriggerBox:AddToggle("TriggerVisibleCheck", {
     Callback = function(v) resolvedCaches.Config.TriggerBot.VisibleCheck = v end,
 })
 resolvedCaches.TriggerBox:AddToggle("SilentTriggerEnabled", {
-    Text = "Silent Aim Trigger Bot", Default = resolvedCaches.Config.SilentTriggerBot.Enabled,
+    Text = "Silent Trigger Bot (Mouse)", Default = resolvedCaches.Config.SilentTriggerBot.Enabled,
     Callback = function(v)
         resolvedCaches.Config.SilentTriggerBot.Enabled = v
         sv({"SilentTriggerDelay","SilentTriggerVisibleCheck"}, v)
@@ -7532,7 +7569,7 @@ resolvedCaches.TriggerBox:AddToggle("SilentTriggerVisibleCheck", {
     Text = "Only When Visible", Default = resolvedCaches.Config.SilentTriggerBot.VisibleCheck,
     Callback = function(v) resolvedCaches.Config.SilentTriggerBot.VisibleCheck = v end,
 })
-resolvedCaches.TriggerBox:AddLabel("Silent trigger uses Silent Aim target/fire.")
+resolvedCaches.TriggerBox:AddLabel("Both use your live mouse cursor. Silent trigger needs Silent Aim.")
 
 resolvedCaches.EmoteBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Emote")
 resolvedCaches.EmoteBox:AddToggle("EmoteEnabled", {

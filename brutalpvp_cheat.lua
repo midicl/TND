@@ -1,8 +1,15 @@
 local resolvedCaches = { texture = {}, aura = {}, hitfx = {}, killaura = {} }
 
--- Startup marker: if this appears in the executor console, the script loaded.
-print("tnd.lol print test")
-print("TND SILENT FIX v5 - hard type guards + MB2 generic fallback")
+-- Verbose startup console. Every stage prints as it completes so a failed
+-- load is obvious instead of showing one generic marker.
+resolvedCaches.loadStep = 0
+function resolvedCaches.loadLog(message)
+    resolvedCaches.loadStep = resolvedCaches.loadStep + 1
+    print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
+end
+
+resolvedCaches.loadLog("boot | TND SILENT FIX v7 | built-in fire, no debug logs")
+resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
     pcall(getgenv().BrutalPvP_Unload)
@@ -17,6 +24,7 @@ pcall(function()
     resolvedCaches.isMobile = uis.TouchEnabled
         and (not uis.MouseEnabled or vp.X < 900)
 end)
+resolvedCaches.loadLog("input mode: " .. (resolvedCaches.isMobile and "touch/mobile" or "mouse/keyboard"))
 
 -- Linoria only listens for MouseButton1 and Mouse.X/Y. On Android/iOS that
 -- means every tap is ignored. Rewrite those checks in the fetched source
@@ -96,8 +104,10 @@ resolvedCaches.loadLibrarySource = function()
 end
 
 resolvedCaches.Library= loadstring(resolvedCaches.loadLibrarySource())()
+resolvedCaches.loadLog("Linoria Library loaded")
 resolvedCaches.ThemeManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua"))()
 resolvedCaches.SaveManager= loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua"))()
+resolvedCaches.loadLog("ThemeManager + SaveManager loaded")
 
 resolvedCaches.Players= game:GetService("Players")
 resolvedCaches.RunService= game:GetService("RunService")
@@ -107,12 +117,7 @@ resolvedCaches.Camera= workspace.CurrentCamera
 
 resolvedCaches.cachedPlayers = resolvedCaches.Players:GetPlayers()
 resolvedCaches.LocalPlayer= resolvedCaches.Players.LocalPlayer
-
-task.defer(function()
-    pcall(function()
-        resolvedCaches.Library:Notify("TND Silent v5 loaded (guards + MB2 fallback)", 6)
-    end)
-end)
+resolvedCaches.loadLog("Roblox services + LocalPlayer ready (" .. tostring(resolvedCaches.LocalPlayer.Name) .. ")")
 
 -- resolvedCaches.charCache: captures character references via CharacterAdded before PeerBodies strips plr.Character
 resolvedCaches.charCache = {}
@@ -232,6 +237,7 @@ task.delay(0.3, function()
         end
     end
 end)
+resolvedCaches.loadLog("character cache + workspace scanners started")
 
 resolvedCaches.LocalMouse = resolvedCaches.LocalPlayer:GetMouse()
 -- Keep the early detection; only fill it here if the first probe was skipped.
@@ -317,8 +323,6 @@ resolvedCaches.Config= {
         Range         = 1000,
 
         Method        = "All",
-        DirectFire    = true,
-        DebugLogs     = false,
         HitChance     = 100,
         Prediction    = 0,
         Smoothness    = 0,
@@ -502,6 +506,7 @@ resolvedCaches.Config= {
         IndexDetect    = false,
     },
 }
+resolvedCaches.loadLog("default config loaded")
 
 resolvedCaches._adonisPassthrough= false
 resolvedCaches.adonisBlockedRemote= nil
@@ -545,6 +550,7 @@ resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
 resolvedCaches.detectedGame= "Unknown"
 resolvedCaches.rayCastOriginTol= 20
 resolvedCaches.framebreakAim= nil
+resolvedCaches.loadLog("combat/shared target state ready")
 
 resolvedCaches.Lighting= game:GetService("Lighting")
 resolvedCaches.originalLighting= {
@@ -1932,14 +1938,17 @@ end)
 resolvedCaches.visibilityRaycastParams= RaycastParams.new()
 resolvedCaches.visibilityRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local function isTargetVisible(originPos, targetPos, targetChar)
-    -- Wallbang means line of sight is irrelevant: never reject a target just
-    -- because a wall is in the way.
-    if resolvedCaches.Config.SilentAim.Wallbang then return true end
+local function isTargetVisible(originPos, targetPos, targetChar, ignoreWallbang)
+    -- Wallbang means line of sight is irrelevant for combat targeting, but the
+    -- Target Info status still shows the real LOS when ignoreWallbang is true.
+    if not ignoreWallbang and resolvedCaches.Config.SilentAim.Wallbang then return true end
     local myChar = resolvedCaches.LocalPlayer.Character
     resolvedCaches.visibilityRaycastParams.FilterDescendantsInstances = myChar and { myChar } or {}
 
-    local result = workspace:Raycast(originPos, targetPos - originPos, resolvedCaches.visibilityRaycastParams)
+    local okRay, result = pcall(function()
+        return workspace:Raycast(originPos, targetPos - originPos, resolvedCaches.visibilityRaycastParams)
+    end)
+    if not okRay then return false end
     if not result then return true end
     return targetChar ~= nil and result.Instance:IsDescendantOf(targetChar)
 end
@@ -2326,11 +2335,16 @@ local function updateTargetInfoPanel()
 
     local distanceText = ""
     if resolvedCaches.Config.TargetInfo.ShowDistance then
-        distanceText = math.floor((pos - resolvedCaches.Camera.CFrame.Position).Magnitude + 0.5) .. "m"
+        local okDist, dist = pcall(function()
+            return (pos - resolvedCaches.Camera.CFrame.Position).Magnitude
+        end)
+        if okDist and type(dist) == "number" then
+            distanceText = math.floor(dist + 0.5) .. "m"
+        end
     end
-    resolvedCaches.TI.distanceLabel.Text = distanceText
+    ti.distanceLabel.Text = distanceText
 
-    local visible = isTargetVisible(resolvedCaches.Camera.CFrame.Position, pos, char)
+    local visible = isTargetVisible(resolvedCaches.Camera.CFrame.Position, pos, char, true)
     local status = visible and "Visible" or "No LOS"
     if resolvedCaches.Config.TargetInfo.ShowSource then
         resolvedCaches.TI.visibleLabel.Text = tostring(sourceName or "Look") .. "  |  " .. status
@@ -4156,25 +4170,9 @@ function resolvedCaches.oldSilentPickOrKeep(state, fovLimit, partName, stickyEna
     return best, bestPos, bestPart
 end
 
--- Silent Aim diagnostics. All state is on resolvedCaches so no new top-level
--- locals are added. Use interval 0 for one-off shot events, or a throttle in
--- seconds for RenderStepped/namecall logs.
-resolvedCaches.saLogLast = {}
-function resolvedCaches.saLog(tag, message, interval, notify)
-    if not resolvedCaches.Config.SilentAim.DebugLogs then return end
-    interval = interval or 0.25
-    local now = tick()
-    local key = tostring(tag)
-    local last = resolvedCaches.saLogLast[key] or 0
-    if interval > 0 and now - last < interval then return end
-    resolvedCaches.saLogLast[key] = now
-
-    local text = "[TND Silent] " .. key .. ": " .. tostring(message)
-    pcall(function() print(text) end)
-    if notify then
-        pcall(function() resolvedCaches.Library:Notify(text, 4) end)
-    end
-end
+-- Silent Aim diagnostics were removed now that the targeting/freeze bugs are
+-- fixed. Keep the function as a no-op so the existing call sites stay harmless.
+function resolvedCaches.saLog() end
 
 local function updateSilentAim()
     if not resolvedCaches.Config.SilentAim.Enabled then
@@ -4282,9 +4280,9 @@ local function updateSilentAim()
     end
 end
 
--- Direct-fire compatibility path from the older working script. The newer
--- shared targeting above stays primary; this only sends the game's shooting
--- remote with the already-resolved aim point/part/team color. Everything is
+-- Built-in fire handling. The newer shared targeting above stays primary;
+-- this always tries the game's real shooting remote first, then falls back to
+-- the generic redirect hooks when that remote is unavailable. Everything is
 -- stored on resolvedCaches so the Luau main-chunk local cap is untouched.
 resolvedCaches.saFiring = false
 resolvedCaches.saLastDirectFire = 0
@@ -4319,8 +4317,7 @@ function resolvedCaches.saShouldRedirect()
     if resolvedCaches.saFiring then return true end
     -- Once the real shooting remote is known, generic hooks stay off between
     -- shots so they cannot interfere with the newer targeting/HUD fixes.
-    if resolvedCaches.Config.SilentAim.DirectFire and resolvedCaches.dhMainEv
-        and resolvedCaches.dhMainEv.Parent then
+    if resolvedCaches.dhMainEv and resolvedCaches.dhMainEv.Parent then
         return false
     end
     return resolvedCaches.fireHeld
@@ -4346,10 +4343,6 @@ function resolvedCaches.saDirectFire(source)
     resolvedCaches.saLog("FIRE", "triggered by " .. tostring(source or "unknown"), 0)
     if not resolvedCaches.Config.SilentAim.Enabled then
         resolvedCaches.saLog("FIRE_SKIP", "Silent Aim is disabled", 2, true)
-        return false
-    end
-    if not resolvedCaches.Config.SilentAim.DirectFire then
-        resolvedCaches.saLog("FIRE_SKIP", "Direct Fire toggle is off", 2, true)
         return false
     end
     if resolvedCaches.saFiring then
@@ -4750,6 +4743,7 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
     return resolvedCaches.Namecall(self, ...)
 end))
 end -- close do block (LEGACY_RAY_METHODS / tryMagicBulletRewrite upvalue scope)
+resolvedCaches.loadLog("namecall + raycast + Mouse.Hit hooks installed")
 
 -- UUID remote blocker: hooks FireServer on any UUID-named RemoteEvent (Adonis/anti-cheat pattern)
 resolvedCaches.uuidBlockedRemotes= {}
@@ -4791,6 +4785,7 @@ task.spawn(function()
         task.wait(1)
     end
 end)
+resolvedCaches.loadLog("UUID/Adonis remote blocker active")
 
 task.defer(function()
     local RS = game:GetService("ReplicatedStorage")
@@ -4991,7 +4986,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v5"
+    local MARKER = "TND SILENT FIX v7"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -5131,6 +5126,7 @@ task.spawn(function()
         end
     end
 end)
+resolvedCaches.loadLog("game detection started (background retries)")
 
 resolvedCaches.Window= resolvedCaches.Library:CreateWindow({
     Title = "TND Client",
@@ -5933,19 +5929,8 @@ resolvedCaches.SilentBox:AddToggle("SilentEnabled", {
     Text = "Enable Silent Aim", Default = resolvedCaches.Config.SilentAim.Enabled,
     Callback = function(v)
         resolvedCaches.Config.SilentAim.Enabled = v
-        sv({"SilentDirectFire","SilentDebugLogs","SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
+        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
         sr({"SilentKey","SilentCircleColor"}, v)
-    end,
-})
-resolvedCaches.SilentBox:AddToggle("SilentDirectFire", {
-    Text = "Direct Fire (Da Hood)", Default = resolvedCaches.Config.SilentAim.DirectFire,
-    Callback = function(v) resolvedCaches.Config.SilentAim.DirectFire = v end,
-})
-resolvedCaches.SilentBox:AddToggle("SilentDebugLogs", {
-    Text = "Debug Logs (Output)", Default = resolvedCaches.Config.SilentAim.DebugLogs,
-    Callback = function(v)
-        resolvedCaches.Config.SilentAim.DebugLogs = v
-        if not v then resolvedCaches.saLogLast = {} end
     end,
 })
 resolvedCaches.SilentBox:AddToggle("SilentAlwaysOn", {
@@ -6525,7 +6510,7 @@ task.defer(function()
     sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
     sr({"AimbotKey","AimbotCircleColor"}, resolvedCaches.Config.Aimbot.Enabled)
     sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
-    sv({"SilentDirectFire","SilentDebugLogs","SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
+    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
     sr({"SilentKey","SilentCircleColor"}, resolvedCaches.Config.SilentAim.Enabled)
     sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, resolvedCaches.Config.TargetInfo.Enabled)
     sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, resolvedCaches.Config.FakeLag.Enabled)
@@ -6545,6 +6530,7 @@ task.defer(function()
     sv({"SettingsAutoLoadInstant","SettingsAutoLoadPath"}, resolvedCaches.Config.Settings.AutoLoadEnabled)
     armTeleportReinject()
 end)
+resolvedCaches.loadLog("menu built + saved settings loaded")
 
 resolvedCaches.Library:SetWatermarkVisibility(false)
 
@@ -6648,12 +6634,15 @@ if resolvedCaches.isMobile then
         btn.MouseButton1Click:Connect(toggleMenu)
         if btn.TouchTap then btn.TouchTap:Connect(toggleMenu) end
     end)
+    resolvedCaches.loadLog("mobile floating TND button + drag ready")
 end
 
 armTeleportReinject()
+resolvedCaches.loadLog("auto load state checked")
 
 setupFovCircle()
 setupCrosshair()
+resolvedCaches.loadLog("visuals ready (FOV circles, crosshair, tracer, target info)")
 
 resolvedCaches.ANTIAIM_STEP_NAME= "BrutalPvP_AntiAim"
 
@@ -6661,9 +6650,6 @@ resolvedCaches.safeStepWarnedAt= {}
 local function safeStep(name, fn)
     local ok, err = pcall(fn)
     if not ok then
-        if resolvedCaches.Config.SilentAim.DebugLogs then
-            resolvedCaches.saLog("STEP_ERR:" .. tostring(name), tostring(err), 2)
-        end
         local now = tick()
         if now - (resolvedCaches.safeStepWarnedAt[name] or 0) >= 2 then
             resolvedCaches.safeStepWarnedAt[name] = now
@@ -6714,8 +6700,9 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
         safeStep("checkAutoLoadGameChange", resolvedCaches.checkAutoLoadGameChange)
     end
 
-    if resolvedCaches._renderFrame % 8 == 0
-        and resolvedCaches.Config.TargetInfo.Enabled then
+    -- Always run this throttled update, even when disabled, so turning the
+    -- Target Info toggle off actually hides the panel instead of freezing it.
+    if resolvedCaches._renderFrame % 8 == 0 then
         safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
     end
 end)
@@ -6723,6 +6710,7 @@ end)
 resolvedCaches.RunService:BindToRenderStep(resolvedCaches.ANTIAIM_STEP_NAME, Enum.RenderPriority.Character.Value, function()
     safeStep("updateAntiAim", updateAntiAim)
 end)
+resolvedCaches.loadLog("render loop + anti-aim bound")
 
 attachAura()
 
@@ -6730,7 +6718,7 @@ attachAura()
 -- fall back to the generic fireHeld redirect window for other games.
 resolvedCaches.LocalMouse.Button1Down:Connect(function()
     if not (resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos) then return end
-    if resolvedCaches.Config.SilentAim.DirectFire and resolvedCaches.saDirectFire("MB1") then return end
+    if resolvedCaches.saDirectFire("MB1") then return end
 
     resolvedCaches.fireHeld = true
     task.delay(0.25, function()
@@ -6757,6 +6745,7 @@ resolvedCaches.UserInputService.InputBegan:Connect(function(input, gameProcessed
         resolvedCaches.saDirectFire("key:" .. tostring(key))
     end
 end)
+resolvedCaches.loadLog("silent aim fire hooks ready (MB1, MB2, key, tools)")
 
 local function Unload()
     for _, set in pairs(resolvedCaches.espCache) do resolvedCaches.destroyDrawingSet(set) end
@@ -6821,3 +6810,4 @@ local function Unload()
 end
 
 getgenv().BrutalPvP_Unload = Unload
+resolvedCaches.loadLog("READY - all systems loaded")

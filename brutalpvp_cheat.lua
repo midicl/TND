@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v11 | built-in fire, no debug logs, Jailbird fire fix")
+resolvedCaches.loadLog("boot | TND SILENT FIX v13 | narrow Jailbird shot gating, crosshair aim center, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -60,73 +60,14 @@ resolvedCaches.loadLibrarySource = function()
         "local ButtonLabel = Library:CreateLabel%(%{%s*Active = false;%s*Size = UDim2%.new%(1, %-6, 1, 0%);%s*Position = UDim2%.new%(0, 6, 0, 0%);%s*TextSize = 14;%s*Text = Value;",
         "local ButtonLabel = Library:CreateLabel({\n                    Active = true;\n                    Size = UDim2.new(1, -6, 1, 0);\n                    Position = UDim2.new(0, 6, 0, 0);\n                    TextSize = 14;\n                    Text = Value;", 1)
 
-    -- Native ScrollingFrame touch scrolling is unreliable in CoreGui on some
-    -- mobile executors. Give every Linoria ScrollingFrame a small custom
-    -- touch-scroll hook that works with the menu's UIScale.
+    -- Register every Linoria ScrollingFrame with the global touch-scroll
+    -- manager injected below. Per-frame InputBegan is unreliable on mobile
+    -- because a finger usually lands on an Active child button/label.
     local scrollPatch = [[
     if _Instance:IsA('ScrollingFrame') then
         _Instance.Active = true;
         _Instance.ScrollingEnabled = false;
-
-        local scrollState = nil;
-        local function getMenuScale(inst)
-            local node = inst;
-            while node do
-                local s = node:FindFirstChildOfClass('UIScale');
-                if s then return s.Scale or 1 end;
-                node = node.Parent;
-            end;
-            return 1;
-        end;
-
-        local function scrollTo(touch)
-            if not scrollState then return end;
-            local point = touch.Position;
-            local sc = scrollState.scale or 1;
-            if sc <= 0 then sc = 1 end;
-            local dx = point.X - scrollState.start.X;
-            local dy = point.Y - scrollState.start.Y;
-            if math.abs(dx) + math.abs(dy) < 6 then return end;
-            local visible = _Instance.AbsoluteSize.Y / sc;
-            local maxCanvas = math.max(0, _Instance.CanvasSize.Y.Offset - visible);
-            _Instance.CanvasPosition = Vector2.new(
-                scrollState.canvas.X,
-                math.clamp(scrollState.canvas.Y - dy / sc, 0, maxCanvas)
-            );
-        end;
-
-        _Instance.InputBegan:Connect(function(Input)
-            if Input.UserInputType == Enum.UserInputType.Touch then
-                local sc = getMenuScale(_Instance);
-                if sc <= 0 then sc = 1 end;
-                scrollState = {
-                    input = Input,
-                    start = Vector2.new(Input.Position.X, Input.Position.Y),
-                    canvas = _Instance.CanvasPosition,
-                    scale = sc
-                };
-            end;
-        end);
-
-        _Instance.InputChanged:Connect(function(Input)
-            if not scrollState then return end;
-            if Input ~= scrollState.input and Input.UserInputType ~= Enum.UserInputType.MouseMovement then return end;
-            scrollTo(Input);
-        end);
-
-        _Instance.InputEnded:Connect(function(Input)
-            if scrollState and Input == scrollState.input then scrollState = nil end;
-        end);
-
-        InputService.TouchMoved:Connect(function(touch)
-            if scrollState then scrollTo(touch) end;
-        end);
-
-        InputService.InputEnded:Connect(function(Input)
-            if Input.UserInputType == Enum.UserInputType.Touch and scrollState and Input == scrollState.input then
-                scrollState = nil;
-            end;
-        end);
+        if registerTouchScroll then registerTouchScroll(_Instance) end;
     end;
 ]]
     src = string.gsub(src,
@@ -263,6 +204,138 @@ end
         if ok and pos then return pos end
         return Vector2.new(Mouse.X, Mouse.Y)
     end
+
+    -- Global touch scroll manager. Linoria's scrolling frames contain Active
+    -- child controls, so per-frame InputBegan often never fires. Hit-test the
+    -- touch point against registered frames and drive CanvasPosition directly.
+    local touchScrolls = {}
+    local activeScroll = nil
+
+    local function getScrollScale(inst)
+        local node = inst
+        while node do
+            local s = node:FindFirstChildOfClass('UIScale')
+            if s then return s.Scale or 1 end
+            node = node.Parent
+        end
+        return 1
+    end
+
+    local function scrollVisible(inst)
+        local node = inst
+        while node and node ~= game do
+            if node.Visible == false then return false end
+            node = node.Parent
+        end
+        return true
+    end
+
+    local function scrollDepth(inst)
+        local d = 0
+        local node = inst.Parent
+        while node do
+            d = d + 1
+            node = node.Parent
+        end
+        return d
+    end
+
+    local function scrollContains(inst, pt)
+        local ok, inside = pcall(function()
+            local ap = inst.AbsolutePosition
+            local as = inst.AbsoluteSize
+            return pt.X >= ap.X and pt.X <= ap.X + as.X
+                and pt.Y >= ap.Y and pt.Y <= ap.Y + as.Y
+        end)
+        return ok and inside == true
+    end
+
+    local function scrollMaxY(inst)
+        local sc = getScrollScale(inst)
+        if sc <= 0 then sc = 1 end
+        local visible = inst.AbsoluteSize.Y / sc
+        local canvasY = inst.CanvasSize.Y.Offset
+        if inst.CanvasSize.Y.Scale ~= 0 then
+            local parent = inst.Parent
+            local parentH = parent and parent.AbsoluteSize.Y or inst.AbsoluteSize.Y
+            canvasY = canvasY + (inst.CanvasSize.Y.Scale * parentH)
+        end
+        return math.max(0, canvasY - visible)
+    end
+
+    local function registerTouchScroll(inst)
+        for _, old in ipairs(touchScrolls) do
+            if old == inst then return end
+        end
+        table.insert(touchScrolls, inst)
+    end
+
+    local function beginTouchScroll(pt, input)
+        local best, bestDepth = nil, -1
+        for _, frame in ipairs(touchScrolls) do
+            if frame.Parent and scrollVisible(frame) and scrollContains(frame, pt)
+                and scrollMaxY(frame) > 1 then
+                local d = scrollDepth(frame)
+                if d > bestDepth then
+                    best, bestDepth = frame, d
+                end
+            end
+        end
+        if not best then return end
+        local sc = getScrollScale(best)
+        if sc <= 0 then sc = 1 end
+        activeScroll = {
+            input = input,
+            frame = best,
+            start = pt,
+            canvas = best.CanvasPosition,
+            scale = sc,
+        }
+    end
+
+    local function moveTouchScroll(pt, input)
+        if not activeScroll then return end
+        -- Accept any Touch move while a scroll is active. Some mobile
+        -- executors pass a fresh InputObject on every TouchMoved event, so
+        -- matching object identity silently kills the scroll.
+        local dx = pt.X - activeScroll.start.X
+        local dy = pt.Y - activeScroll.start.Y
+        if math.abs(dx) + math.abs(dy) < 6 then return end
+        local frame = activeScroll.frame
+        if not frame or not frame.Parent then
+            activeScroll = nil
+            return
+        end
+        frame.CanvasPosition = Vector2.new(
+            activeScroll.canvas.X,
+            math.clamp(activeScroll.canvas.Y - dy / activeScroll.scale, 0, scrollMaxY(frame))
+        )
+    end
+
+    local function endTouchScroll(input)
+        if not activeScroll then return end
+        if input and activeScroll.input and input ~= activeScroll.input then return end
+        activeScroll = nil
+    end
+
+    InputService.InputBegan:Connect(function(Input)
+        if Input.UserInputType ~= Enum.UserInputType.Touch then return end
+        beginTouchScroll(Vector2.new(Input.Position.X, Input.Position.Y), Input)
+    end)
+    InputService.TouchMoved:Connect(function(touch)
+        moveTouchScroll(Vector2.new(touch.Position.X, touch.Position.Y), touch)
+    end)
+    InputService.InputChanged:Connect(function(Input)
+        if Input.UserInputType == Enum.UserInputType.Touch then
+            moveTouchScroll(Vector2.new(Input.Position.X, Input.Position.Y), Input)
+        end
+    end)
+    InputService.InputEnded:Connect(function(Input)
+        if Input.UserInputType == Enum.UserInputType.Touch then endTouchScroll(Input) end
+    end)
+    InputService.TouchEnded:Connect(function()
+        activeScroll = nil
+    end)
 ]]
     local marker = "local InputService = game:GetService('UserInputService');"
     local idx = string.find(src, marker, 1, true)
@@ -779,6 +852,67 @@ resolvedCaches.isJailbird = function()
     return false
 end
 
+-- Jailbird must never rewrite the game's own spawn/setup raycasts. Redirects
+-- are only legal while the local player is alive in match with a real enemy
+-- lock, and the individual ray must look like a shot from the camera/weapon.
+resolvedCaches.jbFireWindowUntil = 0
+resolvedCaches.jbCharReady = function()
+    local char = resolvedCaches.LocalPlayer.Character
+    if not (char and char.Parent) then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local ok, alive = pcall(function() return hum.Health > 0 end)
+    return ok and alive == true
+end
+resolvedCaches.jbLockReady = function()
+    local pos, part = resolvedCaches.silentLockPos, resolvedCaches.silentLockPart
+    return pos ~= nil and typeof(pos) == "Vector3"
+        and part ~= nil and typeof(part) == "Instance" and part.Parent ~= nil
+end
+resolvedCaches.jbShotActive = function()
+    return resolvedCaches.isJailbird()
+        and resolvedCaches.jbCharReady()
+        and resolvedCaches.jbLockReady()
+        and tick() < resolvedCaches.jbFireWindowUntil
+end
+resolvedCaches.jbRayOriginAllowed = function(origin)
+    if typeof(origin) ~= "Vector3" then return false end
+    local cam = resolvedCaches.Camera
+    if not cam then return false end
+    local camCF = cam.CFrame
+    if not resolvedCaches.isJailbird() then
+        return (origin - camCF.Position).Magnitude <= resolvedCaches.rayCastOriginTol
+    end
+    if (origin - camCF.Position).Magnitude <= 25 then return true end
+    local char = resolvedCaches.LocalPlayer.Character
+    if not char then return false end
+    local ok, parts = pcall(function() return char:GetDescendants() end)
+    if not ok or not parts then return false end
+    for _, inst in ipairs(parts) do
+        if inst:IsA("BasePart") and (origin - inst.Position).Magnitude <= 15 then
+            return true
+        end
+    end
+    return false
+end
+resolvedCaches.jbRayDirectionAllowed = function(direction, origin)
+    if typeof(direction) ~= "Vector3" then return false end
+    if not resolvedCaches.isJailbird() then return true end
+    local cam = resolvedCaches.Camera
+    if not cam then return false end
+    local d = direction.Unit
+    local camLook = cam.CFrame.LookVector
+    if d:Dot(camLook) > 0.35 then return true end
+    local pos = resolvedCaches.silentLockPos
+    if typeof(pos) == "Vector3" then
+        local towardTarget = pos - origin
+        if towardTarget.Magnitude > 0 and d:Dot(towardTarget.Unit) > 0.55 then
+            return true
+        end
+    end
+    return false
+end
+
 resolvedCaches.loadLog("combat/shared target state ready")
 resolvedCaches.isJailbird()
 
@@ -1047,8 +1181,30 @@ function resolvedCaches.getMousePos()
     return Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
 end
 
+resolvedCaches.mouseLockedToCenter = function()
+    -- Jailbird is a locked-crosshair FPS. Its camera script does not always
+    -- report MouseBehavior = LockCenter, so treat the viewport center as the
+    -- real aim point there regardless of the OS cursor position.
+    if resolvedCaches.isJailbird() then return true end
+    local ok, behavior = pcall(function() return resolvedCaches.UserInputService.MouseBehavior end)
+    if not ok or not behavior then return false end
+    return behavior == Enum.MouseBehavior.LockCenter
+        or behavior == Enum.MouseBehavior.LockCurrentPosition
+end
+
 local function getAimCenter()
-    if resolvedCaches.Config.Aimbot.CenterScreenAim then
+    -- FPS games such as Jailbird lock the pointer to the crosshair. In that
+    -- state GetMouseLocation is not where the gun is pointing, so every combat
+    -- scan and the Target HUD must use the viewport center instead.
+    if resolvedCaches.Config.Aimbot.CenterScreenAim or resolvedCaches.mouseLockedToCenter() then
+        local vp = resolvedCaches.Camera.ViewportSize
+        return Vector2.new(vp.X / 2, vp.Y / 2)
+    end
+    return resolvedCaches.getMousePos()
+end
+
+function resolvedCaches.getSilentAimCenter()
+    if resolvedCaches.Config.Aimbot.CenterScreenAim or resolvedCaches.mouseLockedToCenter() then
         local vp = resolvedCaches.Camera.ViewportSize
         return Vector2.new(vp.X / 2, vp.Y / 2)
     end
@@ -2346,7 +2502,7 @@ function resolvedCaches.displayCombatTarget(useCombatLock)
         if not pos then return false end
         local radius, center
         if sourceName == "Silent Aim" then
-            radius, center = silent.FOV, resolvedCaches.getMousePos()
+            radius, center = silent.FOV, resolvedCaches.getSilentAimCenter()
         else
             radius, center = aim.FOV, getAimCenter()
         end
@@ -2526,7 +2682,7 @@ local function updateTargetInfoPanel()
     if not plr then
         local aim = resolvedCaches.Config.Aimbot
         plr, pos, part = getClosestTarget(
-            aim.FOV, aim.TargetPart, false, resolvedCaches.getMousePos(),
+            aim.FOV, aim.TargetPart, false, getAimCenter(),
             aim.UseClosestPart or aim.TargetPart == "Closest"
         )
         sourceName = "Look"
@@ -4524,7 +4680,7 @@ local function updateSilentAim()
 
     -- Use the newer targeting fixes: live cursor position and shared
     -- closest-part / sticky helpers, so HUD, tracer and crosshair agree.
-    local mouseCenter = resolvedCaches.getMousePos()
+    local mouseCenter = resolvedCaches.getSilentAimCenter()
     local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
         or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
     local targetPlr, pos, part
@@ -4665,14 +4821,11 @@ function resolvedCaches.saShouldRedirect()
     if not resolvedCaches.Config.SilentAim.Enabled then return false end
     if resolvedCaches.saFiring then return true end
     if resolvedCaches.isJailbird() then
-        -- Keep the aim redirect live for Jailbird's native fire call, including
-        -- automatic fire and tool activation. An unbound key means always-on.
-        local fireOpt = Options and Options.SilentKey
-        local noKey = not fireOpt or not fireOpt.Value or fireOpt.Value == "None" or fireOpt.Value == ""
-        return resolvedCaches.fireHeld
-            or resolvedCaches.Config.SilentAim.AlwaysOn
-            or resolvedCaches.isMobile
-            or noKey
+        -- Jailbird's native fire call must see the redirect, but a global
+        -- always-on redirect rewrites spawn/setup raycasts and stops the game
+        -- from firing. Stay live only while a real enemy lock exists and the
+        -- local character is alive in match.
+        return resolvedCaches.jbCharReady() and resolvedCaches.jbLockReady()
     end
     -- Once the real shooting remote is known, generic hooks stay off between
     -- shots so they cannot interfere with the newer targeting/HUD fixes.
@@ -4728,18 +4881,24 @@ function resolvedCaches.saDirectFire(source)
 
     if resolvedCaches.isJailbird() then
         -- Jailbird-only fire fix: let the game's own tool/mouse fire call run
-        -- untouched and keep only the aim redirect window open. saFiring stays
-        -- false here because it suppresses the real FireServer packet.
+        -- untouched. The namecall/Mouse.Hit hooks redirect the real shot while
+        -- this window is open; saFiring stays false because it suppresses the
+        -- game's native FireServer packet.
+        if not resolvedCaches.jbCharReady() then
+            resolvedCaches.saLog("JAILBIRD_FIRE_SKIP", "local character not ready", 1, true)
+            return false
+        end
+        resolvedCaches.jbFireWindowUntil = tick() + 0.5
         resolvedCaches.saLog("JAILBIRD_FIRE",
-            "native fire path + redirect window; aim=" .. tostring(aimPoint), 0)
+            "native fire path + 0.5s redirect window; aim=" .. tostring(aimPoint), 0)
         resolvedCaches.saFiring = false
         resolvedCaches.fireHeld = true
         registerShotAttempt()
-        task.delay(0.35, function()
+        task.delay(0.5, function()
+            if tick() < resolvedCaches.jbFireWindowUntil then return end
             local fireOpt = Options and Options.SilentKey
             local keepHeld = (resolvedCaches.Config.SilentAim.Enabled
                 and resolvedCaches.Config.SilentAim.AlwaysOn)
-                or resolvedCaches.isMobile
                 or (fireOpt and fireOpt:GetState() or false)
             if not keepHeld then resolvedCaches.fireHeld = false end
         end)
@@ -4854,9 +5013,10 @@ local function silentAimFinalDirection(origin, realDir, realMagnitude)
     end
 
     local aimPoint = resolvedCaches.silentLockPos
+    if typeof(aimPoint) ~= "Vector3" then return nil end
     if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
         local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
-        if ok and vel then
+        if ok and typeof(vel) == "Vector3" then
             aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction
         end
     end
@@ -5075,16 +5235,18 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
         end
     end
 
-    -- Silent aim (exact backup logic)
-    if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
+    -- Silent aim. checkcaller() keeps our own visibility/HUD raycasts clean;
+    -- Jailbird additionally requires the ray to start at the camera/weapon and
+    -- point roughly where the player is aiming, so spawn/setup calls pass.
+    if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled
+        and not checkcaller() and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
         if self == workspace then
             if method == "Raycast" and methodActive("Raycast") then
                 local args = { ... }
                 local origin, direction = args[1], args[2]
                 if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                    local camPos = resolvedCaches.Camera.CFrame.Position
-                    local originOk = (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
-                    if originOk then
+                    if resolvedCaches.jbRayOriginAllowed(origin)
+                        and resolvedCaches.jbRayDirectionAllowed(direction, origin) then
                         local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
                         if newDir then
                             args[2] = newDir
@@ -5097,9 +5259,8 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
                 local args = { ... }
                 local ray = args[1]
                 if typeof(ray) == "Ray" then
-                    local camPos = resolvedCaches.Camera.CFrame.Position
-                    local originOk = (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
-                    if originOk then
+                    if resolvedCaches.jbRayOriginAllowed(ray.Origin)
+                        and resolvedCaches.jbRayDirectionAllowed(ray.Direction, ray.Origin) then
                         local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
                         if newDir then
                             args[1] = Ray.new(ray.Origin, newDir)
@@ -5196,10 +5357,11 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origRC
     local rcOk = pcall(function()
         origRC = hookfunction(workspace.Raycast, function(self, origin, direction, params)
-            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
+            if not checkcaller() and resolvedCaches.Config.SilentAim.Enabled
+                and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                    local camPos = resolvedCaches.Camera.CFrame.Position
-                    if (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                    if resolvedCaches.jbRayOriginAllowed(origin)
+                        and resolvedCaches.jbRayDirectionAllowed(direction, origin) then
                         local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
                         if newDir then direction = newDir end
                     end
@@ -5215,10 +5377,11 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origFPOR
     pcall(function()
         origFPOR = hookfunction(workspace.FindPartOnRay, function(self, ray, ...)
-            if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
+            if not checkcaller() and resolvedCaches.Config.SilentAim.Enabled
+                and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(ray) == "Ray" then
-                    local camPos = resolvedCaches.Camera.CFrame.Position
-                    if (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol then
+                    if resolvedCaches.jbRayOriginAllowed(ray.Origin)
+                        and resolvedCaches.jbRayDirectionAllowed(ray.Direction, ray.Origin) then
                         local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
                         if newDir then ray = Ray.new(ray.Origin, newDir) end
                     end
@@ -5367,7 +5530,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v11"
+    local MARKER = "TND SILENT FIX v13"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -7166,7 +7329,7 @@ if resolvedCaches.isMobile then
         btn.MouseButton1Click:Connect(toggleMenu)
         if btn.TouchTap then btn.TouchTap:Connect(toggleMenu) end
     end)
-    resolvedCaches.loadLog("mobile floating TND button + drag/scroll/dropdown patch ready")
+    resolvedCaches.loadLog("mobile floating TND button + drag/dropdown + global hit-test scroll ready")
 end
 
 armTeleportReinject()
@@ -7234,7 +7397,7 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     -- Always run this throttled update, even when disabled, so turning the
     -- Target Info toggle off actually hides the panel instead of freezing it.
-    if resolvedCaches._renderFrame % 8 == 0 then
+    if resolvedCaches._renderFrame % 4 == 0 then
         safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
     end
 end)

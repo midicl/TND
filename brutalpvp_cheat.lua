@@ -3931,18 +3931,146 @@ local function updateCrosshair()
     end
 end
 
+-- Exact target-selection helpers from the original backup. Silent Aim uses
+-- these instead of the newer shared Aimbot helpers so its sticky/FOV behavior
+-- matches the old working version. Stored on resolvedCaches to avoid new
+-- top-level locals (Luau main chunk cap is 200).
+function resolvedCaches.oldSilentGetCharacterOf(plr)
+    local char = plr.Character
+    if char then return char end
+    char = resolvedCaches.charCache[plr]
+    if char and char.Parent then return char end
+    local model = workspace:FindFirstChild(plr.Name, true)
+    if model and model:IsA("Model") and model:FindFirstChildOfClass("Humanoid", true) then
+        resolvedCaches.charCache[plr] = model
+        return model
+    end
+    return nil
+end
+
+function resolvedCaches.oldSilentIsAlive(plr)
+    local char = resolvedCaches.oldSilentGetCharacterOf(plr)
+    if not (char and char.Parent) then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid", true)
+    if not hum then return false end
+    if hum.Health <= 0 then return false end
+    if hum:GetState() == Enum.HumanoidStateType.Dead then return false end
+    return true
+end
+
+-- Backup combat team check only looked at Aimbot.TeamCheck, not ESP.TeamCheck.
+function resolvedCaches.oldSilentSameTeam(plr)
+    return resolvedCaches.Config.Aimbot.TeamCheck
+        and plr.Team
+        and resolvedCaches.LocalPlayer.Team
+        and plr.Team == resolvedCaches.LocalPlayer.Team
+end
+
+function resolvedCaches.oldSilentGetPart(char, name)
+    local PART_SYNONYMS = {
+        Torso = { "Torso", "UpperTorso" },
+        Head  = { "HitboxHead", "Head", "HBox", "Hitbox", "HeadHitbox" },
+    }
+    for _, candidate in ipairs(PART_SYNONYMS[name] or { name }) do
+        local part = char:FindFirstChild(candidate) or char:FindFirstChild(candidate, true)
+        if part and part:IsA("BasePart") then return part end
+    end
+    return char:FindFirstChild("HumanoidRootPart", true)
+end
+
+function resolvedCaches.oldSilentW2vp(worldPos)
+    return resolvedCaches.Camera:WorldToViewportPoint(worldPos)
+end
+
+function resolvedCaches.oldSilentScreenDistance(p1, p2)
+    return (Vector2.new(p1.X, p1.Y) - Vector2.new(p2.X, p2.Y)).Magnitude
+end
+
+function resolvedCaches.oldSilentIsVisible(originPos, targetPos, targetChar)
+    local myChar = resolvedCaches.LocalPlayer.Character
+    resolvedCaches.visibilityRaycastParams.FilterDescendantsInstances = myChar and { myChar } or {}
+    local result = workspace:Raycast(originPos, targetPos - originPos, resolvedCaches.visibilityRaycastParams)
+    if not result then return true end
+    return targetChar ~= nil and result.Instance:IsDescendantOf(targetChar)
+end
+
+function resolvedCaches.oldSilentGetClosest(fovLimit, partName, requireVisible, center, useClosestPart)
+    local best, bestDist, bestPos, bestPart = nil, math.huge, nil, nil
+    center = center or Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
+    local eyePos = resolvedCaches.Camera.CFrame.Position
+
+    for _, plr in ipairs(resolvedCaches.cachedPlayers) do
+        if plr ~= resolvedCaches.LocalPlayer and resolvedCaches.oldSilentIsAlive(plr) and not resolvedCaches.oldSilentSameTeam(plr) then
+            local charForTarget = resolvedCaches.oldSilentGetCharacterOf(plr)
+            if charForTarget then
+                local partsToCheck = {}
+                if useClosestPart then
+                    for _, inst in ipairs(charForTarget:GetChildren()) do
+                        if inst:IsA("BasePart") then table.insert(partsToCheck, inst) end
+                    end
+                else
+                    local p = resolvedCaches.oldSilentGetPart(charForTarget, partName)
+                    if p then table.insert(partsToCheck, p) end
+                end
+
+                for _, part in ipairs(partsToCheck) do
+                    local okProj, screenPos, onScreen = pcall(function() return resolvedCaches.oldSilentW2vp(part.Position) end)
+                    if okProj and onScreen and screenPos.Z >= 0 then
+                        local d = resolvedCaches.oldSilentScreenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
+                        if d <= fovLimit and d < bestDist then
+                            if not requireVisible or resolvedCaches.oldSilentIsVisible(eyePos, part.Position, charForTarget) then
+                                best, bestDist, bestPos, bestPart = plr, d, part.Position, part
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos, bestPart
+end
+
+function resolvedCaches.oldSilentPickOrKeep(state, fovLimit, partName, stickyEnabled, requireVisible, center)
+    if not stickyEnabled then
+        state.target = nil
+        return resolvedCaches.oldSilentGetClosest(fovLimit, partName, requireVisible, center, false)
+    end
+
+    -- Original backup order: keep the sticky target first, without comparing
+    -- it against a freshly-scanned candidate.
+    if state.target then
+        local plr = state.target
+        local stillValid = plr.Parent and resolvedCaches.oldSilentIsAlive(plr) and not resolvedCaches.oldSilentSameTeam(plr)
+        local stickyChar = stillValid and resolvedCaches.oldSilentGetCharacterOf(plr)
+        local part = stickyChar and resolvedCaches.oldSilentGetPart(stickyChar, partName)
+        if part then
+            local okProj, screenPos, onScreen = pcall(function() return resolvedCaches.oldSilentW2vp(part.Position) end)
+            if okProj and onScreen and screenPos.Z >= 0 then
+                if not requireVisible or resolvedCaches.oldSilentIsVisible(resolvedCaches.Camera.CFrame.Position, part.Position, stickyChar) then
+                    return plr, part.Position, part
+                end
+            end
+        end
+        state.target = nil
+    end
+
+    local best, bestPos, bestPart = resolvedCaches.oldSilentGetClosest(fovLimit, partName, requireVisible, center, false)
+    state.target = best
+    return best, bestPos, bestPart
+end
+
 local function updateSilentAim()
-    -- Restored from the original backup version.
     if not resolvedCaches.Config.SilentAim.Enabled then
         resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
         resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, nil, nil, nil)
         return
     end
 
-    -- Old version used LocalMouse.X/Y and only UseClosestPart for closest-part
-    -- mode. "Closest" in the dropdown is no longer part of this subsystem.
-    local mouseCenter = Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
+    -- Use the newer targeting fixes: live cursor position and shared
+    -- closest-part / sticky helpers, so HUD, tracer and crosshair agree.
+    local mouseCenter = resolvedCaches.getMousePos()
     local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
+        or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
     local targetPlr, pos, part
     if useCP then
         targetPlr, pos, part = getClosestTarget(
@@ -3953,8 +4081,27 @@ local function updateSilentAim()
     else
         targetPlr, pos, part = pickOrKeepTarget(
             resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
-            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter
+            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, useCP
         )
+    end
+
+    -- Compatibility fallback: if the live-cursor scan finds nothing (some
+    -- executors/games report GetMouseLocation badly), retry with the original
+    -- LocalMouse-based backup scan so Silent Aim still locks.
+    if not pos then
+        local oldCenter = Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
+        if resolvedCaches.Config.SilentAim.UseClosestPart then
+            targetPlr, pos, part = resolvedCaches.oldSilentGetClosest(
+                resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+                resolvedCaches.Config.SilentAim.VisibleCheck, oldCenter, true
+            )
+            resolvedCaches.silentStickyState.target = targetPlr
+        else
+            targetPlr, pos, part = resolvedCaches.oldSilentPickOrKeep(
+                resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+                resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, oldCenter
+            )
+        end
     end
 
     if pos then
@@ -3967,7 +4114,6 @@ local function updateSilentAim()
     resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = pos, part
     resolvedCaches.setCombatTarget(resolvedCaches.silentTarget, targetPlr, pos, part)
 
-    -- Original camera rotation behavior from the backup.
     if resolvedCaches.Config.SilentAim.LookAtTarget and resolvedCaches.silentLockPos and resolvedCaches.fireHeld then
         resolvedCaches.Camera.CFrame = CFrame.new(resolvedCaches.Camera.CFrame.Position, resolvedCaches.silentLockPos)
     end
@@ -3997,12 +4143,9 @@ local function silentAimFinalDirection(origin, realDir, realMagnitude)
 end
 
 local function methodActive(name)
-
-    if resolvedCaches.Config.SilentAim.StealthMode then
-        return name == "MouseHit"
-    end
-    local m = resolvedCaches.Config.SilentAim.Method
-    return m == "All" or m == name
+    -- Keep every silent-aim path live. A saved Method value such as "MouseHit"
+    -- used to disable the Raycast branch and made shots look untouched.
+    return true
 end
 
 resolvedCaches.oldMouseIndex = nil
@@ -4010,25 +4153,18 @@ resolvedCaches.mouseHookOk= (not resolvedCaches.Config.SilentAim.StealthMode) an
     resolvedCaches.oldMouseIndex = hookmetamethod(resolvedCaches.LocalMouse, "__index", newcclosure(function(self, key)
         if resolvedCaches._adonisPassthrough then return resolvedCaches.oldMouseIndex(self, key) end
         if resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos and methodActive("MouseHit") and not checkcaller() then
-            -- Never let an error in the override break Mouse.Hit reads.
-            local okAim, override = pcall(function()
-                if key == "Hit" then
-                    if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
-                        local aimPoint = resolvedCaches.silentLockPos
-                        if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
-                            local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
-                            if ok and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
-                        end
-                        -- Restored from the old working version: games that
-                        -- read Mouse.Hit.p expect this exact identity CFrame.
-                        return CFrame.new(aimPoint)
+            if key == "Hit" then
+                if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
+                    local aimPoint = resolvedCaches.silentLockPos
+                    if resolvedCaches.Config.SilentAim.Prediction > 0 and resolvedCaches.silentLockPart then
+                        local ok, vel = pcall(function() return resolvedCaches.silentLockPart.AssemblyLinearVelocity end)
+                        if ok and vel then aimPoint = aimPoint + vel * resolvedCaches.Config.SilentAim.Prediction end
                     end
-                elseif key == "Target" and resolvedCaches.silentLockPart then
-                    return resolvedCaches.silentLockPart
+                    return CFrame.new(aimPoint)
                 end
-                return nil
-            end)
-            if okAim and override ~= nil then return override end
+            elseif key == "Target" and resolvedCaches.silentLockPart then
+                return resolvedCaches.silentLockPart
+            end
         end
         return resolvedCaches.oldMouseIndex(self, key)
     end))
@@ -4100,20 +4236,11 @@ resolvedCaches.LEGACY_RAY_METHODS= {
 }
 
 local function tryMagicBulletRewrite(args)
-    -- Restored from the old working version: read the real Mouse.Hit through
-    -- the saved metamethod, match Vector3 bullet positions near it (or the
-    -- camera crosshair for custom-camera games), and replace those positions.
-    local mouseHit = nil
-    if resolvedCaches.oldMouseIndex then
-        local okHit, hit = pcall(function()
-            return resolvedCaches.oldMouseIndex(resolvedCaches.LocalMouse, "Hit")
-        end)
-        if okHit and typeof(hit) == "CFrame" then mouseHit = hit.Position end
-    else
-        local okHit, hit = pcall(function() return resolvedCaches.LocalMouse.Hit end)
-        if okHit and typeof(hit) == "CFrame" then mouseHit = hit.Position end
-    end
-    if not mouseHit then return false end
+    -- Exact backup logic. checkcaller() is true inside our own namecall hook,
+    -- so LocalMouse.Hit here is the real, unhooked mouse position.
+    local okHit, hit = pcall(function() return resolvedCaches.LocalMouse.Hit end)
+    if not (okHit and hit) then return false end
+    local mouseHit = hit.Position
 
     local crosshairHit = mouseHit
     if resolvedCaches.detectedGame and resolvedCaches.detectedGame ~= "Unknown" then
@@ -4209,58 +4336,46 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
         end
     end
 
-    -- Silent aim. Any error here must never swallow the original call: a
-    -- thrown hook is the classic "gun stops firing after locking on" bug.
+    -- Silent aim (exact backup logic)
     if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.fireHeld and resolvedCaches.silentLockPos then
-        -- Nested closures can't read the hook's varargs, so pack them once.
-        local packedArgs = table.pack(...)
-        local ok, handled, result = pcall(function()
-            local args = packedArgs
-            if self == workspace then
-                if method == "Raycast" and methodActive("Raycast") then
-                    local origin, direction = args[1], args[2]
-                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                        local camPos = resolvedCaches.Camera.CFrame.Position
-                        local originOk = (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
-                        if originOk then
-                            local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
-                            if newDir then
-                                args[2] = newDir
-                                local wp = resolvedCaches.wallbang.params()
-                                if wp then args[3] = wp end
-                                return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
-                            end
-                        end
-                    end
-                elseif resolvedCaches.LEGACY_RAY_METHODS[method] and methodActive("FindPartOnRay") then
-                    local ray = args[1]
-                    if typeof(ray) == "Ray" then
-                        local camPos = resolvedCaches.Camera.CFrame.Position
-                        local originOk = (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
-                        if originOk then
-                            local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
-                            if newDir then
-                                args[1] = Ray.new(ray.Origin, newDir)
-                                if resolvedCaches.Config.SilentAim.Wallbang or resolvedCaches.wallbang.active() then
-                                    return true, resolvedCaches.wallbang.results(self, unpack(args, 1, args.n))
-                                end
-                                return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
-                            end
+        if self == workspace then
+            if method == "Raycast" and methodActive("Raycast") then
+                local args = { ... }
+                local origin, direction = args[1], args[2]
+                if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                    local camPos = resolvedCaches.Camera.CFrame.Position
+                    local originOk = (origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
+                    if originOk then
+                        local newDir = silentAimFinalDirection(origin, direction.Unit, direction.Magnitude)
+                        if newDir then
+                            args[2] = newDir
+                            return resolvedCaches.Namecall(self, unpack(args))
                         end
                     end
                 end
-            -- Old behavior: RemoteArgs rewriting only runs when RemoteArgs is
-            -- explicitly selected. It must not fire under the default "All".
-            elseif method == "FireServer" and resolvedCaches.Config.SilentAim.Method == "RemoteArgs" then
-                if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
-                    if tryMagicBulletRewrite(args) then
-                        return true, resolvedCaches.Namecall(self, unpack(args, 1, args.n))
+            elseif resolvedCaches.LEGACY_RAY_METHODS[method] and methodActive("FindPartOnRay") then
+                local args = { ... }
+                local ray = args[1]
+                if typeof(ray) == "Ray" then
+                    local camPos = resolvedCaches.Camera.CFrame.Position
+                    local originOk = (ray.Origin - camPos).Magnitude <= resolvedCaches.rayCastOriginTol
+                    if originOk then
+                        local newDir = silentAimFinalDirection(ray.Origin, ray.Direction.Unit, ray.Direction.Magnitude)
+                        if newDir then
+                            args[1] = Ray.new(ray.Origin, newDir)
+                            return resolvedCaches.Namecall(self, unpack(args))
+                        end
                     end
                 end
             end
-            return false, nil
-        end)
-        if ok and handled then return result end
+        elseif method == "FireServer" and resolvedCaches.Config.SilentAim.Method == "RemoteArgs" then
+            if math.random() * 100 <= resolvedCaches.Config.SilentAim.HitChance then
+                local args = { ... }
+                if tryMagicBulletRewrite(args) then
+                    return resolvedCaches.Namecall(self, unpack(args))
+                end
+            end
+        end
     end
 
     return resolvedCaches.Namecall(self, ...)

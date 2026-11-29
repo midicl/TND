@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v13 | narrow Jailbird shot gating, crosshair aim center, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v14 | safe namecall gating, crosshair aim center, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -807,6 +807,7 @@ resolvedCaches.silentStickyState= { target = nil }
 resolvedCaches.aimbotTarget = { plr = nil, pos = nil, part = nil }
 resolvedCaches.silentTarget = { plr = nil, pos = nil, part = nil }
 resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
+resolvedCaches._internalRay = false
 resolvedCaches.champCache= {}
 resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
 resolvedCaches.detectedGame= "Unknown"
@@ -2331,9 +2332,11 @@ local function isTargetVisible(originPos, targetPos, targetChar, ignoreWallbang)
     local myChar = resolvedCaches.LocalPlayer.Character
     resolvedCaches.visibilityRaycastParams.FilterDescendantsInstances = myChar and { myChar } or {}
 
+    resolvedCaches._internalRay = true
     local okRay, result = pcall(function()
         return workspace:Raycast(originPos, targetPos - originPos, resolvedCaches.visibilityRaycastParams)
     end)
+    resolvedCaches._internalRay = false
     if not okRay then return false end
     if not result then return true end
     return targetChar ~= nil and result.Instance:IsDescendantOf(targetChar)
@@ -5235,11 +5238,15 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
         end
     end
 
-    -- Silent aim. checkcaller() keeps our own visibility/HUD raycasts clean;
-    -- Jailbird additionally requires the ray to start at the camera/weapon and
-    -- point roughly where the player is aiming, so spawn/setup calls pass.
+    -- Silent aim. Only shot-shaped namecalls reach the redirect logic, so GUI
+    -- :Connect/:SetValue calls never touch the hooks. _internalRay keeps our
+    -- own visibility/HUD raycasts clean without calling checkcaller() on every
+    -- namecall (that overflowed the C stack on some executors).
     if not resolvedCaches.Config.SilentAim.StealthMode and resolvedCaches.Config.SilentAim.Enabled
-        and not checkcaller() and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
+        and resolvedCaches.silentLockPos then
+        local rayCall = self == workspace and (method == "Raycast" or resolvedCaches.LEGACY_RAY_METHODS[method])
+        local remoteCall = method == "FireServer" and resolvedCaches.Config.SilentAim.Method == "RemoteArgs"
+        if (rayCall or remoteCall) and not resolvedCaches._internalRay and resolvedCaches.saShouldRedirect() then
         if self == workspace then
             if method == "Raycast" and methodActive("Raycast") then
                 local args = { ... }
@@ -5279,6 +5286,7 @@ resolvedCaches.Namecall = hookmetamethod(game, "__namecall", newcclosure(functio
                     return resolvedCaches.Namecall(self, unpack(args))
                 end
             end
+        end
         end
     end
 
@@ -5357,7 +5365,7 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origRC
     local rcOk = pcall(function()
         origRC = hookfunction(workspace.Raycast, function(self, origin, direction, params)
-            if not checkcaller() and resolvedCaches.Config.SilentAim.Enabled
+            if not resolvedCaches._internalRay and resolvedCaches.Config.SilentAim.Enabled
                 and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
                     if resolvedCaches.jbRayOriginAllowed(origin)
@@ -5377,7 +5385,7 @@ if resolvedCaches.Config.SilentAim.StealthMode then
     local origFPOR
     pcall(function()
         origFPOR = hookfunction(workspace.FindPartOnRay, function(self, ray, ...)
-            if not checkcaller() and resolvedCaches.Config.SilentAim.Enabled
+            if not resolvedCaches._internalRay and resolvedCaches.Config.SilentAim.Enabled
                 and resolvedCaches.saShouldRedirect() and resolvedCaches.silentLockPos then
                 if typeof(ray) == "Ray" then
                     if resolvedCaches.jbRayOriginAllowed(ray.Origin)
@@ -5530,7 +5538,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v13"
+    local MARKER = "TND SILENT FIX v14"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(

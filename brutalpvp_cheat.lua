@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v8 | built-in fire, no debug logs, mobile drag handle")
+resolvedCaches.loadLog("boot | TND SILENT FIX v9 | built-in fire, no debug logs, FOV fill/gradient")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -388,6 +388,15 @@ resolvedCaches.Config= {
         UseClosestPart = false,
         ShowFOVCircle = true,
         CircleColor   = Color3.fromRGB(255, 255, 255),
+
+        FillFOV           = false,
+        FillGradient      = true,
+        FillRainbow       = false,
+        RainbowSpeed      = 0.25,
+        FillTransparency  = 0.85,
+        FillColor         = Color3.fromRGB(255, 255, 255),
+        FillGradientColor = Color3.fromRGB(0, 85, 255),
+
         StickyAim     = true,
         VisibleCheck  = false,
         LookAtTarget  = false,
@@ -409,6 +418,15 @@ resolvedCaches.Config= {
         Smoothness    = 0,
         ShowFOVCircle = false,
         CircleColor   = Color3.fromRGB(255, 0, 0),
+
+        FillFOV           = false,
+        FillGradient      = true,
+        FillRainbow       = false,
+        RainbowSpeed      = 0.25,
+        FillTransparency  = 0.82,
+        FillColor         = Color3.fromRGB(255, 0, 0),
+        FillGradientColor = Color3.fromRGB(255, 255, 255),
+
         LookAtTarget      = false,
 
         StealthMode       = false,
@@ -3877,11 +3895,94 @@ local function updateAimbot()
 end
 
 resolvedCaches.silentFovCircle= nil
+resolvedCaches.fovFillRings = {}
+resolvedCaches.silentFovFillRings = {}
+resolvedCaches.FOV_FILL_RING_COUNT = 16
 resolvedCaches.targetTracer= nil
 resolvedCaches.targetTracerGlow= nil
 resolvedCaches.targetTracerDot= nil
 
+resolvedCaches.makeFovFillRings = function(count)
+    local rings = {}
+    for i = 1, count do
+        local ring = Drawing.new("Circle")
+        ring.Thickness = 1
+        ring.NumSides = 48
+        ring.Filled = true
+        ring.Transparency = 1
+        ring.Visible = false
+        rings[i] = ring
+    end
+    return rings
+end
+
+resolvedCaches.lerpFovColor = function(a, b, t)
+    return Color3.new(
+        a.R + (b.R - a.R) * t,
+        a.G + (b.G - a.G) * t,
+        a.B + (b.B - a.B) * t
+    )
+end
+
+resolvedCaches.fovRainbowColor = function(speed, offset)
+    local hue = (tick() * (speed or 0) + (offset or 0)) % 1
+    return Color3.fromHSV(hue, 1, 1)
+end
+
+resolvedCaches.updateFovFill = function(rings, cfg, center, radius)
+    if not rings or not cfg or not center or not radius or radius <= 0 or not cfg.FillFOV then
+        if rings then
+            for i = 1, #rings do rings[i].Visible = false end
+        end
+        return
+    end
+
+    local inner, outer
+    if cfg.FillRainbow then
+        inner = resolvedCaches.fovRainbowColor(cfg.RainbowSpeed, 0)
+        outer = resolvedCaches.fovRainbowColor(cfg.RainbowSpeed, 0.25)
+    else
+        inner = cfg.FillColor or Color3.new(1, 1, 1)
+        outer = cfg.FillGradientColor or inner
+    end
+
+    local trans = math.clamp(cfg.FillTransparency or 0.85, 0, 0.99)
+    local n = #rings
+    if n == 0 then return end
+
+    if not cfg.FillGradient or n == 1 then
+        local ring = rings[1]
+        ring.Position = center
+        ring.Radius = radius
+        ring.Color = inner
+        ring.Transparency = trans
+        ring.Visible = true
+        for i = 2, n do rings[i].Visible = false end
+        return
+    end
+
+    -- Concentric filled circles approximate a radial gradient. Each layer is
+    -- very faint; stacked they reach the requested transparency at the center
+    -- while the outside edge stays soft.
+    local targetAlpha = 1 - trans
+    local layerAlpha = targetAlpha <= 0 and 0 or (1 - (1 - targetAlpha) ^ (1 / n))
+    local layerTrans = 1 - layerAlpha
+    for i = 1, n do
+        local t = (i - 1) / (n - 1)
+        local ring = rings[i]
+        ring.Position = center
+        ring.Radius = math.max(1, radius * (1 - t))
+        ring.Color = resolvedCaches.lerpFovColor(inner, outer, t)
+        ring.Transparency = layerTrans
+        ring.Visible = true
+    end
+end
+
 local function setupFovCircle()
+    -- Fill rings are created first so the outline circle draws on top of them.
+    resolvedCaches.fovFillRings = resolvedCaches.makeFovFillRings(resolvedCaches.FOV_FILL_RING_COUNT)
+    resolvedCaches.silentFovFillRings = resolvedCaches.makeFovFillRings(resolvedCaches.FOV_FILL_RING_COUNT)
+
     resolvedCaches.fovCircle = Drawing.new("Circle")
     resolvedCaches.fovCircle.Thickness = 1
     resolvedCaches.fovCircle.NumSides = 48
@@ -3915,29 +4016,36 @@ local function setupFovCircle()
 end
 
 local function updateFovCircle()
+    local center = resolvedCaches.getMousePos()
 
     if not (resolvedCaches.fovCircle and resolvedCaches.Config.Aimbot.ShowFOVCircle and resolvedCaches.aimHeld) then
         if resolvedCaches.fovCircle then resolvedCaches.fovCircle.Visible = false end
+        resolvedCaches.updateFovFill(resolvedCaches.fovFillRings, resolvedCaches.Config.Aimbot, center, 0)
         return
     end
     resolvedCaches.fovCircle.Radius = resolvedCaches.Config.Aimbot.FOV
     -- Draw at the live cursor, never screen center, so the circle sits
     -- exactly where cursor-based targeting looks for enemies.
-    resolvedCaches.fovCircle.Position = resolvedCaches.getMousePos()
+    resolvedCaches.fovCircle.Position = center
     resolvedCaches.fovCircle.Color = resolvedCaches.Config.Aimbot.CircleColor
     resolvedCaches.fovCircle.Visible = true
+    resolvedCaches.updateFovFill(resolvedCaches.fovFillRings, resolvedCaches.Config.Aimbot, center, resolvedCaches.Config.Aimbot.FOV)
 end
 
 local function updateSilentFovCircle()
+    local center = resolvedCaches.getMousePos()
+
     if not (resolvedCaches.silentFovCircle and resolvedCaches.Config.SilentAim.ShowFOVCircle and resolvedCaches.fireHeld) then
         if resolvedCaches.silentFovCircle then resolvedCaches.silentFovCircle.Visible = false end
+        resolvedCaches.updateFovFill(resolvedCaches.silentFovFillRings, resolvedCaches.Config.SilentAim, center, 0)
         return
     end
     resolvedCaches.silentFovCircle.Radius = resolvedCaches.Config.SilentAim.FOV
 
-    resolvedCaches.silentFovCircle.Position = resolvedCaches.getMousePos()
+    resolvedCaches.silentFovCircle.Position = center
     resolvedCaches.silentFovCircle.Color = resolvedCaches.Config.SilentAim.CircleColor
     resolvedCaches.silentFovCircle.Visible = true
+    resolvedCaches.updateFovFill(resolvedCaches.silentFovFillRings, resolvedCaches.Config.SilentAim, center, resolvedCaches.Config.SilentAim.FOV)
 end
 
 -- Visuals read the already-combat-resolved lock first. Falling back to a
@@ -5067,7 +5175,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v8"
+    local MARKER = "TND SILENT FIX v9"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -5969,8 +6077,8 @@ resolvedCaches.AimbotBox:AddToggle("AimbotEnabled", {
     Text = "Enable Aimbot", Default = resolvedCaches.Config.Aimbot.Enabled,
     Callback = function(v)
         resolvedCaches.Config.Aimbot.Enabled = v
-        sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, v)
-        sr({"AimbotKey","AimbotCircleColor"}, v)
+        sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotFillFOV","AimbotGradientFill","AimbotRainbowFill","AimbotRainbowSpeed","AimbotFillTransparency","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, v)
+        sr({"AimbotKey","AimbotCircleColor","AimbotFillColor","AimbotFillGradientColor"}, v)
     end,
 })
 resolvedCaches.AimbotBox:AddToggle("AimbotAlwaysOn", {
@@ -6018,6 +6126,38 @@ resolvedCaches.LabelRefs.AimbotCircleColor = resolvedCaches.AimbotBox:AddLabel("
 resolvedCaches.LabelRefs.AimbotCircleColor:AddColorPicker("AimbotCircleColor", {
     Default = resolvedCaches.Config.Aimbot.CircleColor, Title = "FOV Circle Color",
     Callback = function(v) resolvedCaches.Config.Aimbot.CircleColor = v end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotFillFOV", {
+    Text = "Fill FOV", Default = resolvedCaches.Config.Aimbot.FillFOV,
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillFOV = v end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotGradientFill", {
+    Text = "Gradient Fill", Default = resolvedCaches.Config.Aimbot.FillGradient,
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillGradient = v end,
+})
+resolvedCaches.AimbotBox:AddToggle("AimbotRainbowFill", {
+    Text = "Rainbow Fill", Default = resolvedCaches.Config.Aimbot.FillRainbow,
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillRainbow = v end,
+})
+resolvedCaches.AimbotBox:AddSlider("AimbotRainbowSpeed", {
+    Text = "Rainbow Speed", Default = resolvedCaches.Config.Aimbot.RainbowSpeed,
+    Min = 0, Max = 2, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Aimbot.RainbowSpeed = v end,
+})
+resolvedCaches.AimbotBox:AddSlider("AimbotFillTransparency", {
+    Text = "Fill Transparency", Default = resolvedCaches.Config.Aimbot.FillTransparency,
+    Min = 0, Max = 0.99, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillTransparency = v end,
+})
+resolvedCaches.LabelRefs.AimbotFillColor = resolvedCaches.AimbotBox:AddLabel("Fill Color")
+resolvedCaches.LabelRefs.AimbotFillColor:AddColorPicker("AimbotFillColor", {
+    Default = resolvedCaches.Config.Aimbot.FillColor, Title = "FOV Fill Color",
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillColor = v end,
+})
+resolvedCaches.LabelRefs.AimbotFillGradientColor = resolvedCaches.AimbotBox:AddLabel("Fill Gradient Color")
+resolvedCaches.LabelRefs.AimbotFillGradientColor:AddColorPicker("AimbotFillGradientColor", {
+    Default = resolvedCaches.Config.Aimbot.FillGradientColor, Title = "FOV Fill Gradient Color",
+    Callback = function(v) resolvedCaches.Config.Aimbot.FillGradientColor = v end,
 })
 resolvedCaches.AimbotBox:AddToggle("AimbotVisibleCheck", {
     Text = "Visible Check", Default = resolvedCaches.Config.Aimbot.VisibleCheck,
@@ -6080,8 +6220,8 @@ resolvedCaches.SilentBox:AddToggle("SilentEnabled", {
     Text = "Enable Silent Aim", Default = resolvedCaches.Config.SilentAim.Enabled,
     Callback = function(v)
         resolvedCaches.Config.SilentAim.Enabled = v
-        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, v)
-        sr({"SilentKey","SilentCircleColor"}, v)
+        sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV","SilentFillFOV","SilentGradientFill","SilentRainbowFill","SilentRainbowSpeed","SilentFillTransparency"}, v)
+        sr({"SilentKey","SilentCircleColor","SilentFillColor","SilentFillGradientColor"}, v)
     end,
 })
 resolvedCaches.SilentBox:AddToggle("SilentAlwaysOn", {
@@ -6171,6 +6311,38 @@ resolvedCaches.LabelRefs.SilentCircleColor = resolvedCaches.SilentBox:AddLabel("
 resolvedCaches.LabelRefs.SilentCircleColor:AddColorPicker("SilentCircleColor", {
     Default = resolvedCaches.Config.SilentAim.CircleColor, Title = "FOV Circle Color",
     Callback = function(v) resolvedCaches.Config.SilentAim.CircleColor = v end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentFillFOV", {
+    Text = "Fill FOV", Default = resolvedCaches.Config.SilentAim.FillFOV,
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillFOV = v end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentGradientFill", {
+    Text = "Gradient Fill", Default = resolvedCaches.Config.SilentAim.FillGradient,
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillGradient = v end,
+})
+resolvedCaches.SilentBox:AddToggle("SilentRainbowFill", {
+    Text = "Rainbow Fill", Default = resolvedCaches.Config.SilentAim.FillRainbow,
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillRainbow = v end,
+})
+resolvedCaches.SilentBox:AddSlider("SilentRainbowSpeed", {
+    Text = "Rainbow Speed", Default = resolvedCaches.Config.SilentAim.RainbowSpeed,
+    Min = 0, Max = 2, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.RainbowSpeed = v end,
+})
+resolvedCaches.SilentBox:AddSlider("SilentFillTransparency", {
+    Text = "Fill Transparency", Default = resolvedCaches.Config.SilentAim.FillTransparency,
+    Min = 0, Max = 0.99, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillTransparency = v end,
+})
+resolvedCaches.LabelRefs.SilentFillColor = resolvedCaches.SilentBox:AddLabel("Fill Color")
+resolvedCaches.LabelRefs.SilentFillColor:AddColorPicker("SilentFillColor", {
+    Default = resolvedCaches.Config.SilentAim.FillColor, Title = "FOV Fill Color",
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillColor = v end,
+})
+resolvedCaches.LabelRefs.SilentFillGradientColor = resolvedCaches.SilentBox:AddLabel("Fill Gradient Color")
+resolvedCaches.LabelRefs.SilentFillGradientColor:AddColorPicker("SilentFillGradientColor", {
+    Default = resolvedCaches.Config.SilentAim.FillGradientColor, Title = "FOV Fill Gradient Color",
+    Callback = function(v) resolvedCaches.Config.SilentAim.FillGradientColor = v end,
 })
 resolvedCaches.EmoteBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Emote")
 resolvedCaches.EmoteBox:AddToggle("EmoteEnabled", {
@@ -6658,11 +6830,11 @@ task.defer(function()
     sr({"VisualsFootTrailColor"}, resolvedCaches.Config.Visuals.FootTrailsEnabled)
     sv({"VisualsOrbitTextCount","VisualsOrbitTextBrightness","VisualsOrbitTextRadius","VisualsOrbitTextSpeed","VisualsOrbitTextHeight"}, resolvedCaches.Config.Visuals.OrbitTextEnabled)
     sr({"VisualsOrbitTextColor"}, resolvedCaches.Config.Visuals.OrbitTextEnabled)
-    sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
-    sr({"AimbotKey","AimbotCircleColor"}, resolvedCaches.Config.Aimbot.Enabled)
+    sv({"AimbotAlwaysOn","AimbotCenterScreenAim","AimbotStickyAim","AimbotFOV","AimbotSmoothness","AimbotTargetPart","AimbotShowFOV","AimbotFillFOV","AimbotGradientFill","AimbotRainbowFill","AimbotRainbowSpeed","AimbotFillTransparency","AimbotVisibleCheck","AimbotLookAtTarget","AimbotTeamCheck"}, resolvedCaches.Config.Aimbot.Enabled)
+    sr({"AimbotKey","AimbotCircleColor","AimbotFillColor","AimbotFillGradientColor"}, resolvedCaches.Config.Aimbot.Enabled)
     sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
-    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV"}, resolvedCaches.Config.SilentAim.Enabled)
-    sr({"SilentKey","SilentCircleColor"}, resolvedCaches.Config.SilentAim.Enabled)
+    sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV","SilentFillFOV","SilentGradientFill","SilentRainbowFill","SilentRainbowSpeed","SilentFillTransparency"}, resolvedCaches.Config.SilentAim.Enabled)
+    sr({"SilentKey","SilentCircleColor","SilentFillColor","SilentFillGradientColor"}, resolvedCaches.Config.SilentAim.Enabled)
     sv({"TargetInfoUseCombat","TargetInfoShowDistance","TargetInfoShowSource"}, resolvedCaches.Config.TargetInfo.Enabled)
     sv({"FakeLagMethod","FakeLagIntensity","FakeLagReleaseFrames","FakeLagDesyncWallbang","FakeLagShowStatus"}, resolvedCaches.Config.FakeLag.Enabled)
     sv({"LagStatusMethod","LagStatusState","LagStatusView","LagStatusShots"}, resolvedCaches.Config.FakeLag.ShowStatus)
@@ -6793,7 +6965,7 @@ resolvedCaches.loadLog("auto load state checked")
 
 setupFovCircle()
 setupCrosshair()
-resolvedCaches.loadLog("visuals ready (FOV circles, crosshair, tracer, target info)")
+resolvedCaches.loadLog("visuals ready (FOV circles + fill/gradient, crosshair, tracer, target info)")
 
 resolvedCaches.ANTIAIM_STEP_NAME= "BrutalPvP_AntiAim"
 
@@ -6949,6 +7121,8 @@ local function Unload()
     restoreWorld()
     if resolvedCaches.fovCircle then resolvedCaches.fovCircle:Remove() end
     if resolvedCaches.silentFovCircle then resolvedCaches.silentFovCircle:Remove() end
+    for _, ring in ipairs(resolvedCaches.fovFillRings or {}) do pcall(function() ring:Remove() end) end
+    for _, ring in ipairs(resolvedCaches.silentFovFillRings or {}) do pcall(function() ring:Remove() end) end
     if resolvedCaches.targetTracerGlow then resolvedCaches.targetTracerGlow:Remove() end
     if resolvedCaches.targetTracer then resolvedCaches.targetTracer:Remove() end
     if resolvedCaches.targetTracerDot then resolvedCaches.targetTracerDot:Remove() end

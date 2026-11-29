@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v17 | GUI namecalls bypass hooks, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v18 | mobile scroll bar, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -135,6 +135,28 @@ resolvedCaches.loadLibrarySource = function()
     if _Instance:IsA('ScrollingFrame') then
         _Instance.Active = true;
         _Instance.ScrollingEnabled = false;
+        local parent = _Instance.Parent;
+        if parent then
+            local bar = Instance.new('Frame');
+            bar.Name = 'TNDScrollBar';
+            bar.BackgroundColor3 = Library.AccentColor or Color3.fromRGB(0, 85, 255);
+            bar.BorderSizePixel = 0;
+            bar.ZIndex = (_Instance.ZIndex or 1) + 1;
+            bar.Active = false;
+            bar.Selectable = false;
+            bar.Visible = false;
+            bar.Parent = parent;
+            if Library.AddToRegistry then
+                pcall(function() Library:AddToRegistry(bar, { BackgroundColor3 = 'AccentColor' }) end);
+            end;
+            local p, s = _Instance.Position, _Instance.Size;
+            if attachScrollBar then
+                attachScrollBar(_Instance, bar, UDim2.new(
+                    p.X.Scale + s.X.Scale, p.X.Offset + s.X.Offset - 6,
+                    p.Y.Scale, p.Y.Offset + 2
+                ));
+            end;
+        end;
         if registerTouchScroll then registerTouchScroll(_Instance) end;
     end;
 ]]
@@ -277,7 +299,15 @@ end
     -- child controls, so per-frame InputBegan often never fires. Hit-test the
     -- touch point against registered frames and drive CanvasPosition directly.
     local touchScrolls = {}
+    local scrollBars = setmetatable({}, { __mode = 'k' })
     local activeScroll = nil
+
+    -- Each ScrollingFrame gets a thin visual thumb parented beside it. The
+    -- thumb is kept out of the ScrollingFrame itself so Linoria's UIListLayout
+    -- and dropdown rebuilds never treat it as a content item.
+    local function attachScrollBar(inst, bar, base)
+        scrollBars[inst] = { bar = bar, base = base }
+    end
 
     local function getScrollScale(inst)
         local node = inst
@@ -329,6 +359,37 @@ end
             canvasY = canvasY + (inst.CanvasSize.Y.Scale * parentH)
         end
         return math.max(0, canvasY - visible)
+    end
+
+    local function updateScrollBars()
+        for frame, data in next, scrollBars do
+            local bar = data.bar
+            if not frame or not frame.Parent or not bar or not bar.Parent then
+                if bar then pcall(function() bar:Destroy() end) end
+                scrollBars[frame] = nil
+            else
+                local maxY = scrollMaxY(frame)
+                local sc = getScrollScale(frame)
+                if sc <= 0 then sc = 1 end
+                local localH = frame.AbsoluteSize.Y / sc
+                if not scrollVisible(frame) or maxY <= 1 or localH <= 1 then
+                    bar.Visible = false
+                else
+                    local canvasY = maxY + localH
+                    local thumbH = math.clamp((localH * localH) / canvasY, 18, localH)
+                    local travel = math.max(0, localH - thumbH)
+                    local progress = math.clamp(frame.CanvasPosition.Y / maxY, 0, 1)
+                    local y = progress * travel
+                    local base = data.base
+                    bar.Size = UDim2.new(0, 4, 0, thumbH)
+                    bar.Position = UDim2.new(
+                        base.X.Scale, base.X.Offset,
+                        base.Y.Scale, base.Y.Offset + y
+                    )
+                    bar.Visible = true
+                end
+            end
+        end
     end
 
     local function registerTouchScroll(inst)
@@ -404,6 +465,8 @@ end
     InputService.TouchEnded:Connect(function()
         activeScroll = nil
     end)
+    local RunServiceForScroll = game:GetService('RunService')
+    RunServiceForScroll.RenderStepped:Connect(updateScrollBars)
 ]]
     local marker = "local InputService = game:GetService('UserInputService');"
     local idx = string.find(src, marker, 1, true)
@@ -5653,7 +5716,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v17"
+    local MARKER = "TND SILENT FIX v18"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(

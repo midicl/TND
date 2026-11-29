@@ -98,6 +98,11 @@ resolvedCaches.loadLibrarySource = function()
                 TND_LayoutBusy[Side] = false
             end);]])
 
+    -- Expose Linoria's private toggle state so combat features can stand down
+    -- while the menu is open. Window.Holder.Visible lags during the fade-out.
+    src = replaceOnce(src, "    local Toggled = false;",
+        "    local Toggled = false;\n    Library.IsOpen = function() return Toggled end;")
+
     if not resolvedCaches.isMobile then return src end
 
     src = string.gsub(src, "Input%.UserInputType == Enum%.UserInputType%.MouseButton1", "isClickInput(Input)")
@@ -740,6 +745,17 @@ resolvedCaches.Config= {
         UseClosestPart    = false,
         Wallbang          = false,
     },
+    TriggerBot = {
+        Enabled       = false,
+        Delay         = 0.12,
+        FOV           = 24,
+        VisibleCheck  = true,
+    },
+    SilentTriggerBot = {
+        Enabled       = false,
+        Delay         = 0.12,
+        VisibleCheck  = true,
+    },
     Chams = {
         Enabled            = true,
         ThroughWalls       = true,
@@ -950,6 +966,9 @@ resolvedCaches.hitSound.Volume = 0.8
 resolvedCaches.hitSound.Parent = game:GetService("SoundService")
 resolvedCaches.aimHeld= false
 resolvedCaches.fireHeld= false
+resolvedCaches._normalTriggerFiring= false
+resolvedCaches.triggerLastFire= 0
+resolvedCaches.silentTriggerLastFire= 0
 resolvedCaches.fovCircle= nil
 resolvedCaches.aimStickyState= { target = nil }
 resolvedCaches.silentStickyState= { target = nil }
@@ -1332,6 +1351,27 @@ function resolvedCaches.getMousePos()
     local ok, pos = pcall(function() return resolvedCaches.UserInputService:GetMouseLocation() end)
     if ok and pos then return Vector2.new(pos.X, pos.Y) end
     return Vector2.new(resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y)
+end
+
+-- Combat features must stand down while the Linoria menu is open; otherwise a
+-- click on a toggle/dropdown is also read as a shot or a new aim target.
+function resolvedCaches.menuIsOpen()
+    local lib = resolvedCaches.Library
+    if not lib then return false end
+    if type(lib.IsOpen) == "function" then
+        local ok, open = pcall(lib.IsOpen)
+        if ok and open then return true end
+    end
+    local holder = resolvedCaches.Window and resolvedCaches.Window.Holder
+    if holder then
+        local ok, visible = pcall(function() return holder.Visible end)
+        if ok and visible then return true end
+    end
+    for frame in next, lib.OpenedFrames or {} do
+        local ok, visible = pcall(function() return frame.Visible end)
+        if ok and visible then return true end
+    end
+    return false
 end
 
 resolvedCaches.mouseLockedToCenter = function()
@@ -3241,15 +3281,40 @@ local function updateForceThirdPerson()
         if hum.CameraOffset ~= wanted then hum.CameraOffset = wanted end
     end)
 
-    -- Unlock the player's camera the same way the supplied snippet does. Then
-    -- lock the pointer to center so looking around behaves like shift lock and
-    -- the mouse does not have to be dragged across the screen to turn.
+    -- Unlock the player's camera the same way the supplied snippet does. Keep a
+    -- minimum zoom while forced third person is on: right-click shift lock used
+    -- to zoom all the way to 0 and put the camera inside the character.
     pcall(function()
         local player = resolvedCaches.LocalPlayer
         player.CameraMaxZoomDistance = 99999
         player.CameraMode = Enum.CameraMode.Classic
-        player.CameraMinZoomDistance = 0
+        local minZoom = math.max(1, distance * 0.75)
+        if player.CameraMinZoomDistance ~= minZoom then
+            player.CameraMinZoomDistance = minZoom
+        end
     end)
+
+    -- Roblox's right-click shift lock can still snap the camera onto the head
+    -- before this Last-priority step runs. If the camera is inside the body,
+    -- push it straight back along the current look direction without changing
+    -- where the player is looking.
+    pcall(function()
+        local cam = resolvedCaches.Camera
+        local head = char:FindFirstChild("Head", true) or char:FindFirstChild("HitboxHead", true)
+        local focus = head and head.Position or nil
+        if not focus then
+            local hrp = char:FindFirstChild("HumanoidRootPart", true)
+            focus = hrp and (hrp.Position + Vector3.new(0, 1.5, 0)) or nil
+        end
+        if not focus then return end
+        if (cam.CFrame.Position - focus).Magnitude < distance * 0.4 then
+            local look = cam.CFrame.LookVector
+            if look.Magnitude > 0 then
+                cam.CFrame = CFrame.new(focus - look * distance, focus)
+            end
+        end
+    end)
+
     if cfg.ShiftLock then
         pcall(function()
             if resolvedCaches.UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
@@ -3446,12 +3511,21 @@ local function clearHeadDown()
     if head and original then
         pcall(function() head.CFrame = original end)
     end
+    local neck = resolvedCaches._headDownNeck
+    local neckTransform = resolvedCaches._headDownNeckTransform
+    if neck and neck.Parent and neckTransform then
+        pcall(function() neck.Transform = neckTransform end)
+    end
     resolvedCaches._headDownHead = nil
     resolvedCaches._headDownOriginal = nil
+    resolvedCaches._headDownNeck = nil
+    resolvedCaches._headDownNeckTransform = nil
 end
 
 -- Head Down rotates only the neck/head joint. FakeDown tilts HumanoidRootPart
 -- and flips the whole body; this keeps the rig upright like a first-person view.
+-- Animators overwrite Motor6D.Transform before RenderStep, so this is also run
+-- from a Last-priority step below instead of only from the Character step.
 local function applyHeadDown(char, angle)
     if not char then return end
     local head = char:FindFirstChild("HitboxHead", true) or char:FindFirstChild("Head", true)
@@ -3459,6 +3533,11 @@ local function applyHeadDown(char, angle)
     local tilt = CFrame.Angles(-math.rad(math.clamp(angle or 80, 0, 89)), 0, 0)
     local neck = char:FindFirstChild("Neck", true) or head:FindFirstChild("Neck", true)
     if neck and neck:IsA("Motor6D") then
+        if resolvedCaches._headDownNeck ~= neck then
+            local ok, original = pcall(function() return neck.Transform end)
+            resolvedCaches._headDownNeck = neck
+            resolvedCaches._headDownNeckTransform = ok and original or nil
+        end
         pcall(function() neck.Transform = tilt end)
         return
     end
@@ -3474,9 +3553,12 @@ local function updateAntiAim()
     local AA = resolvedCaches.Config.AntiAim
     if not AA.Enabled or AA.Mode ~= "Head Down" then clearHeadDown() end
     if not AA.Enabled then return end
-    -- Fake Lag owns the rig while it is active; letting Anti-Aim write the real
-    -- root part too would desync the server view and snap the caught-up body.
-    if resolvedCaches.Config.FakeLag.Enabled and resolvedCaches._fakeLagState.active then return end
+    -- Fake Lag owns the root part while active; Head Down only touches the neck
+    -- joint, so it is safe (and expected) to keep applying it.
+    if AA.Mode ~= "Head Down"
+        and resolvedCaches.Config.FakeLag.Enabled and resolvedCaches._fakeLagState.active then
+        return
+    end
     local char = resolvedCaches.LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart", true)
     if not hrp then return end
@@ -4701,6 +4783,13 @@ end
 
 local function updateAimbot()
 
+    -- Menu clicks must never move the camera or pick a new aim target.
+    if resolvedCaches.menuIsOpen() then
+        resolvedCaches.aimStickyState.target = nil
+        resolvedCaches.setCombatTarget(resolvedCaches.aimbotTarget, nil, nil, nil)
+        return
+    end
+
     if not (resolvedCaches.Config.Aimbot.Enabled and (resolvedCaches.aimHeld or resolvedCaches.Config.Aimbot.LookAtTarget)) then
         resolvedCaches.aimStickyState.target = nil
         resolvedCaches.setCombatTarget(resolvedCaches.aimbotTarget, nil, nil, nil)
@@ -5233,6 +5322,10 @@ local function updateSilentAim()
         return
     end
 
+    -- Freeze targeting while the menu is open; menu cursor movement is not an
+    -- intentional aim change, and fire hooks are blocked separately below.
+    if resolvedCaches.menuIsOpen() then return end
+
     -- Use the newer targeting fixes: live cursor position and shared
     -- closest-part / sticky helpers, so HUD, tracer and crosshair agree.
     local mouseCenter = resolvedCaches.getSilentAimCenter()
@@ -5374,6 +5467,9 @@ end
 
 function resolvedCaches.saShouldRedirect()
     if not resolvedCaches.Config.SilentAim.Enabled then return false end
+    -- Normal trigger bot must stay a normal game shot even when Silent Aim is
+    -- enabled/always-on; its tool activation is marked while it fires.
+    if resolvedCaches._normalTriggerFiring then return false end
     if resolvedCaches.saFiring then return true end
     if resolvedCaches.isJailbird() then
         -- Jailbird's native fire call must see the redirect, but a global
@@ -5523,10 +5619,78 @@ function resolvedCaches.saDirectFire(source)
     return true
 end
 
+local function getEquippedTool()
+    local char = resolvedCaches.LocalPlayer.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        local ok, tool = pcall(function() return hum:GetEquippedTool() end)
+        if ok and tool and tool:IsA("Tool") then return tool end
+    end
+    for _, obj in ipairs(char:GetChildren()) do
+        if obj:IsA("Tool") then return obj end
+    end
+    return nil
+end
+
+-- Normal Trigger Bot uses the game's own tool activation path, so the shot is
+-- not redirected by Silent Aim. Silent Trigger Bot uses saDirectFire instead.
+local function updateTriggerBots()
+    if resolvedCaches.menuIsOpen() then return end
+    local now = tick()
+
+    local normal = resolvedCaches.Config.TriggerBot
+    if normal.Enabled and now - resolvedCaches.triggerLastFire >= (normal.Delay or 0.12) then
+        local center = getAimCenter()
+        local _, pos = getClosestTarget(
+            normal.FOV or 24, "Head", normal.VisibleCheck ~= false, center, true
+        )
+        if pos then
+            resolvedCaches.triggerLastFire = now
+            local tool = getEquippedTool()
+            resolvedCaches._normalTriggerFiring = true
+            local fired = false
+            if tool then
+                fired = pcall(function() tool:Activate() end)
+            else
+                -- Games without a Tool gun still listen for a real MB1 press.
+                local clickPos = resolvedCaches.getMousePos()
+                fired = pcall(function()
+                    local vim = game:GetService("VirtualInputManager")
+                    vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, true, game, 0)
+                    vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, false, game, 0)
+                end)
+            end
+            resolvedCaches._normalTriggerFiring = false
+            if fired then registerShotAttempt() end
+        end
+    end
+
+    local silent = resolvedCaches.Config.SilentTriggerBot
+    if silent.Enabled and resolvedCaches.Config.SilentAim.Enabled
+        and now - resolvedCaches.silentTriggerLastFire >= (silent.Delay or 0.12) then
+        local center = resolvedCaches.getSilentAimCenter()
+        local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
+            or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
+        local _, pos = getClosestTarget(
+            resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+            silent.VisibleCheck ~= false, center, useCP
+        )
+        if pos then
+            resolvedCaches.silentTriggerLastFire = now
+            updateSilentAim()
+            resolvedCaches.saDirectFire("silent-trigger")
+        end
+    end
+end
+resolvedCaches.updateTriggerBots = updateTriggerBots
+
 function resolvedCaches.saWatchTool(tool)
     if not tool or not tool:IsA("Tool") then return end
     if resolvedCaches.saToolConns[tool] then return end
     resolvedCaches.saToolConns[tool] = tool.Activated:Connect(function()
+        if resolvedCaches._normalTriggerFiring then return end
+        if resolvedCaches.menuIsOpen() then return end
         resolvedCaches.saDirectFire("tool:" .. tostring(tool.Name))
     end)
 end
@@ -6115,7 +6279,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v22"
+    local MARKER = "TND SILENT FIX v23"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(
@@ -7329,6 +7493,47 @@ resolvedCaches.LabelRefs.SilentFillGradientColor:AddColorPicker("SilentFillGradi
     Default = resolvedCaches.Config.SilentAim.FillGradientColor, Title = "FOV Fill Gradient Color",
     Callback = function(v) resolvedCaches.Config.SilentAim.FillGradientColor = v end,
 })
+
+resolvedCaches.TriggerBox = resolvedCaches.Tabs.Combat:AddRightGroupbox("Trigger Bot")
+resolvedCaches.TriggerBox:AddToggle("TriggerEnabled", {
+    Text = "Normal Trigger Bot", Default = resolvedCaches.Config.TriggerBot.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.TriggerBot.Enabled = v
+        sv({"TriggerDelay","TriggerFOV","TriggerVisibleCheck"}, v)
+    end,
+})
+resolvedCaches.TriggerBox:AddSlider("TriggerDelay", {
+    Text = "Shot Delay (sec)", Default = resolvedCaches.Config.TriggerBot.Delay,
+    Min = 0.02, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.TriggerBot.Delay = v end,
+})
+resolvedCaches.TriggerBox:AddSlider("TriggerFOV", {
+    Text = "Crosshair Radius", Default = resolvedCaches.Config.TriggerBot.FOV,
+    Min = 4, Max = 150, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.TriggerBot.FOV = v end,
+})
+resolvedCaches.TriggerBox:AddToggle("TriggerVisibleCheck", {
+    Text = "Only When Visible", Default = resolvedCaches.Config.TriggerBot.VisibleCheck,
+    Callback = function(v) resolvedCaches.Config.TriggerBot.VisibleCheck = v end,
+})
+resolvedCaches.TriggerBox:AddToggle("SilentTriggerEnabled", {
+    Text = "Silent Aim Trigger Bot", Default = resolvedCaches.Config.SilentTriggerBot.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.SilentTriggerBot.Enabled = v
+        sv({"SilentTriggerDelay","SilentTriggerVisibleCheck"}, v)
+    end,
+})
+resolvedCaches.TriggerBox:AddSlider("SilentTriggerDelay", {
+    Text = "Silent Shot Delay (sec)", Default = resolvedCaches.Config.SilentTriggerBot.Delay,
+    Min = 0.02, Max = 1, Rounding = 2, Compact = true,
+    Callback = function(v) resolvedCaches.Config.SilentTriggerBot.Delay = v end,
+})
+resolvedCaches.TriggerBox:AddToggle("SilentTriggerVisibleCheck", {
+    Text = "Only When Visible", Default = resolvedCaches.Config.SilentTriggerBot.VisibleCheck,
+    Callback = function(v) resolvedCaches.Config.SilentTriggerBot.VisibleCheck = v end,
+})
+resolvedCaches.TriggerBox:AddLabel("Silent trigger uses Silent Aim target/fire.")
+
 resolvedCaches.EmoteBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Emote")
 resolvedCaches.EmoteBox:AddToggle("EmoteEnabled", {
     Text = "Enable Emote", Default = resolvedCaches.Config.Emote.Enabled,
@@ -7992,6 +8197,7 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
     safeStep("updateCameraFOV", updateCameraFOV)
     safeStep("updateAimbot", updateAimbot)
     safeStep("updateSilentAim", updateSilentAim)
+    safeStep("updateTriggerBots", resolvedCaches.updateTriggerBots)
     -- Neither Look At Target wanted the rig this frame: give AutoRotate back.
     if not resolvedCaches.rigLookWanted then restoreAutoRotate() end
     safeStep("updateFlight", updateFlight)
@@ -8033,7 +8239,9 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
     end
 end)
 
-resolvedCaches.RunService:BindToRenderStep(resolvedCaches.ANTIAIM_STEP_NAME, Enum.RenderPriority.Character.Value, function()
+-- Animators write neck/root CFrames before RenderStep. Running anti-aim at Last
+-- makes Head Down and the other rig modes stick instead of being overwritten.
+resolvedCaches.RunService:BindToRenderStep(resolvedCaches.ANTIAIM_STEP_NAME, Enum.RenderPriority.Last.Value, function()
     safeStep("updateAntiAim", updateAntiAim)
 end)
 -- Run after the game's camera code so first-person locks cannot overwrite it.
@@ -8048,6 +8256,7 @@ attachAura()
 -- Fire the game's real shooting remote first; if that path is unavailable,
 -- fall back to the generic fireHeld redirect window for other games.
 resolvedCaches.LocalMouse.Button1Down:Connect(function()
+    if resolvedCaches.menuIsOpen() or resolvedCaches._normalTriggerFiring then return end
     if not (resolvedCaches.Config.SilentAim.Enabled and resolvedCaches.silentLockPos) then return end
     if resolvedCaches.saDirectFire("MB1") then return end
 
@@ -8060,9 +8269,18 @@ resolvedCaches.LocalMouse.Button1Down:Connect(function()
     end)
 end)
 
--- Also honor a non-MB1 Fire Key. MB1 is already handled by Button1Down above.
+-- Right-click is the game's shift-lock key. Re-assert our locked-center third
+-- person state right after it so the camera cannot zoom inside the body.
+-- The same hook also handles the non-MB1 Silent Aim fire key.
 resolvedCaches.UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if resolvedCaches.Config.Camera.ForceThirdPerson
+        and resolvedCaches.Config.Camera.ShiftLock
+        and input.UserInputType == Enum.UserInputType.MouseButton2
+        and not resolvedCaches.menuIsOpen() then
+        task.defer(function() pcall(updateForceThirdPerson) end)
+    end
     if gameProcessed then return end
+    if resolvedCaches.menuIsOpen() then return end
     local fireOpt = Options and Options.SilentKey
     if not fireOpt or not fireOpt.Value or fireOpt.Value == "MB1" then return end
     local key = fireOpt.Value
@@ -8100,6 +8318,10 @@ local function Unload()
     pcall(function() resolvedCaches.auraCharConn:Disconnect() end)
     resolvedCaches.Camera.FieldOfView = resolvedCaches.originalFOV
     resolvedCaches.Config.SilentAim.Enabled = false
+    resolvedCaches.Config.TriggerBot.Enabled = false
+    resolvedCaches.Config.SilentTriggerBot.Enabled = false
+    resolvedCaches._normalTriggerFiring = false
+    pcall(clearHeadDown)
     resolvedCaches.saFiring = false
     pcall(function() if resolvedCaches.saCharAddedConn then resolvedCaches.saCharAddedConn:Disconnect() end end)
     pcall(function() if resolvedCaches.saToolChildAddedConn then resolvedCaches.saToolChildAddedConn:Disconnect() end end)

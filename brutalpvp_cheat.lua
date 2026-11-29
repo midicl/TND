@@ -8,7 +8,7 @@ function resolvedCaches.loadLog(message)
     print(string.format("[TND %02d] %s", resolvedCaches.loadStep, tostring(message)))
 end
 
-resolvedCaches.loadLog("boot | TND SILENT FIX v14 | safe namecall gating, crosshair aim center, no debug logs")
+resolvedCaches.loadLog("boot | TND SILENT FIX v15 | guarded config callbacks, crosshair aim center, no debug logs")
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
 if getgenv().BrutalPvP_Unload then
@@ -2831,6 +2831,18 @@ local function applyCustomSky()
     resolvedCaches.customSkyInstance = clone
 end
 
+-- SaveManager replays every saved callback at load. Preset callbacks call
+-- applyCustomSky/attachAura, which rebuild dropdowns and can re-enter the same
+-- callback. One guard per heavy side effect breaks that loop.
+local rawApplyCustomSky = applyCustomSky
+applyCustomSky = function()
+    if resolvedCaches._inApplySky then return end
+    resolvedCaches._inApplySky = true
+    local ok, err = pcall(rawApplyCustomSky)
+    resolvedCaches._inApplySky = false
+    if not ok then warn("[TND] applyCustomSky: " .. tostring(err)) end
+end
+
 local function updateWorld()
     local W = resolvedCaches.Config.World
 
@@ -4045,6 +4057,15 @@ local function attachAura()
     resolvedCaches.activeAura.attachmentOffsets = attachmentOffsets
     resolvedCaches.activeAura.emitterSizes = emitterSizes
     resolvedCaches.activeAura.trailWidths = trailWidths
+end
+
+local rawAttachAura = attachAura
+attachAura = function()
+    if resolvedCaches._inAttachAura then return end
+    resolvedCaches._inAttachAura = true
+    local ok, err = pcall(rawAttachAura)
+    resolvedCaches._inAttachAura = false
+    if not ok then warn("[TND] attachAura: " .. tostring(err)) end
 end
 
 local function updateAuraFollow()
@@ -5538,7 +5559,7 @@ local function armTeleportReinject()
 
     -- Refuse to re-inject a stale cached copy. This is the most common reason
     -- the Silent Aim fixes appear to "not apply" after a game change.
-    local MARKER = "TND SILENT FIX v14"
+    local MARKER = "TND SILENT FIX v15"
     if not string.find(source, MARKER, 1, true) then
         resolvedCaches.autoLoadSource = nil
         pcall(function() resolvedCaches.Library:Notify(

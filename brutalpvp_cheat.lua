@@ -533,6 +533,7 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
         Movement  = "109463522861706",
         Misc      = "136623465713368",
         World     = "137623872962804",
+        NPC       = "130045183204879",
         Config    = "137300573942266",
     }
     local function iconForName(name)
@@ -602,6 +603,164 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
 
     A.keyName = function(_, el) return el and keyNameFrom(el.Key) end
 
+    -- ------------------------------------------------------------
+    -- Linoria-compatibility layer for the custom HUD panels.
+    -- The Target Info / Fake Lag cards were written against Linoria's
+    -- instance helpers, but Kiwisense has no equivalent. These wrappers
+    -- create real instances and register them with the Kiwisense theme
+    -- so K:ChangeTheme updates them live.
+    -- ------------------------------------------------------------
+    local THEME_ALIASES = {
+        BackgroundColor = "Background",
+        MainColor       = "Inline",
+        OutlineColor    = "Border",
+        AccentColor     = "Accent",
+        FontColor       = "Text",
+        ImageColor      = "Image",
+        ElementColor    = "Element",
+    }
+    local registry, registryMap = {}, {}
+    A.Registry = registry
+    A.RegistryMap = registryMap
+
+    local hudGui = nil
+    local function ensureHudGui()
+        if hudGui and hudGui.Parent then return hudGui end
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "scammerhook_hud"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        -- Below the menu (DisplayOrder 2), so the menu always draws on top.
+        gui.DisplayOrder = 1
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+        local function tryParent(parent)
+            if not parent then return false end
+            local ok = pcall(function() gui.Parent = parent end)
+            return ok and gui.Parent == parent
+        end
+        local attached = false
+        -- Match the menu's own container first. Kiwisense puts its holder in
+        -- CoreGui, which is also the most reliable place for the HUD.
+        pcall(function()
+            local holder = K.Holder and K.Holder.Instance
+            if holder and holder.Parent then attached = tryParent(holder.Parent) end
+        end)
+        if not attached then
+            pcall(function() if gethui then attached = tryParent(gethui()) end end)
+        end
+        if not attached then
+            pcall(function() attached = tryParent(game:GetService("CoreGui")) end)
+        end
+        if not attached then
+            pcall(function()
+                local plr = game:GetService("Players").LocalPlayer
+                if plr then attached = tryParent(plr:FindFirstChildOfClass("PlayerGui")) end
+            end)
+        end
+        hudGui = gui
+        resolvedCaches.hudScreenGui = gui
+        return gui
+    end
+
+    function A:Create(Class, Properties)
+        local inst = Class
+        if type(Class) == "string" then inst = Instance.new(Class) end
+        if not inst then return nil end
+        for Property, Value in pairs(Properties or {}) do
+            pcall(function() inst[Property] = Value end)
+        end
+        return inst
+    end
+
+    local function applyThemeProperty(instance, property, colorKey)
+        if type(colorKey) == "function" then
+            pcall(function() instance[property] = colorKey() end)
+            return colorKey
+        end
+        local themeKey = THEME_ALIASES[colorKey] or colorKey
+        local color = K.Theme and K.Theme[themeKey]
+        if color then pcall(function() instance[property] = color end) end
+        return themeKey
+    end
+
+    function A:AddToRegistry(Instance, Properties, IsHud)
+        if not Instance then return end
+        local themeProps = {}
+        for Property, ColorKey in pairs(Properties or {}) do
+            themeProps[Property] = applyThemeProperty(Instance, Property, ColorKey)
+        end
+        local Data = {
+            Instance = Instance,
+            Properties = themeProps,
+            IsHud = IsHud and true or false,
+        }
+        registry[#registry + 1] = Data
+        registryMap[Instance] = Data
+        if next(themeProps) and type(K.AddToTheme) == "function" then
+            -- Kiwisense unwraps `.Instance`, so hand it a wrapper rather than
+            -- the raw Instance (indexing unknown properties on an Instance
+            -- raises in Roblox).
+            pcall(function() K:AddToTheme({ Instance = Instance }, themeProps) end)
+        end
+        return Data
+    end
+
+    function A:RemoveFromRegistry(Instance)
+        local Data = registryMap[Instance]
+        if not Data then return end
+        for i = #registry, 1, -1 do
+            if registry[i] == Data then table.remove(registry, i) end
+        end
+        registryMap[Instance] = nil
+        if K.ThemeItems then
+            for i = #K.ThemeItems, 1, -1 do
+                local item = K.ThemeItems[i]
+                if item.Item == Instance then table.remove(K.ThemeItems, i) end
+            end
+        end
+        if K.ThemeMap then K.ThemeMap[Instance] = nil end
+    end
+
+    function A:ChangeItemTheme(Instance, Properties)
+        if not Instance then return end
+        local themeProps = {}
+        for Property, ColorKey in pairs(Properties or {}) do
+            themeProps[Property] = applyThemeProperty(Instance, Property, ColorKey)
+        end
+        local Data = registryMap[Instance]
+        if Data then Data.Properties = themeProps end
+        if not (K.ThemeMap and K.ThemeMap[Instance]) then
+            if type(K.AddToTheme) == "function" then
+                pcall(function() K:AddToTheme({ Instance = Instance }, themeProps) end)
+            end
+        elseif type(K.ChangeItemTheme) == "function" then
+            pcall(function() K:ChangeItemTheme({ Instance = Instance }, themeProps) end)
+        end
+    end
+
+    function A:CreateLabel(Properties, IsHud)
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        if K.Font then
+            pcall(function() label.FontFace = K.Font end)
+        else
+            pcall(function() label.Font = Enum.Font.Gotham end)
+        end
+        label.TextColor3 = (K.Theme and K.Theme.Text) or Color3.new(1, 1, 1)
+        label.TextSize = 16
+        label.TextStrokeTransparency = 0
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.new(0, 0, 0)
+        stroke.Thickness = 1
+        stroke.LineJoinMode = Enum.LineJoinMode.Miter
+        stroke.Parent = label
+        for Property, Value in pairs(Properties or {}) do
+            pcall(function() label[Property] = Value end)
+        end
+        self:AddToRegistry(label, { TextColor3 = "FontColor" }, IsHud)
+        return label
+    end
+
     function A:Notify(text, duration)
         pcall(function()
             K:Notification({
@@ -623,7 +782,11 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
     end
     A.ToggleUI = A.Toggle
 
-    function A:SetWatermarkVisibility() end
+    function A:SetWatermarkVisibility(Visible)
+        if resolvedCaches.applyWatermarkVisibility then
+            resolvedCaches.applyWatermarkVisibility(Visible)
+        end
+    end
 
     function A:Unload()
         pcall(function() K:Unload() end)
@@ -805,7 +968,27 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
     end
 
     -- `Library.ToggleKeybind = Options.X` should drive Kiwisense's menu bind.
+    -- `__index` exposes Linoria's colour fields from the live Kiwisense theme,
+    -- so panels created after a theme change pick up the current colours.
     setmetatable(A, {
+        __index = function(t, key)
+            if key == "ScreenGui" then
+                return ensureHudGui()
+            end
+            local themeKey = THEME_ALIASES[key]
+            if themeKey then
+                return K.Theme and K.Theme[themeKey]
+            end
+            if key == "AccentColorDark" then
+                local accent = K.Theme and K.Theme.Accent
+                if accent and type(K.GetDarkerColor) == "function" then
+                    local ok, dark = pcall(function() return K:GetDarkerColor(accent) end)
+                    if ok and dark then return dark end
+                end
+                return accent
+            end
+            return nil
+        end,
         __newindex = function(t, key, value)
             rawset(t, key, value)
             if key == "ToggleKeybind" then
@@ -1205,6 +1388,12 @@ resolvedCaches.Config= {
         ShowStatus     = true,
     },
 
+    NPC = {
+        Enabled     = false,   -- add non-player Humanoids to combat targeting
+        ESP         = false,   -- draw ESP on NPCs
+        MaxDistance = 1200,
+        Color       = Color3.fromRGB(255, 170, 60),
+    },
     CameraStretch = {
         Enabled = false,
         X = 1.0,
@@ -1288,6 +1477,7 @@ resolvedCaches.Config= {
         AutoLoadPath      = "brutalpvp_cheat.lua",
         MenuToggleKey     = "RightControl",
         ShowKeybindList   = true,
+        ShowWatermark     = true,
     },
     TargetInfo = {
         Enabled        = false,
@@ -1687,6 +1877,10 @@ resolvedCaches.HITFX_PRESETS= {
 }
 
 local function getCharacterOf(plr)
+    -- NPC targets are Models, not Players; the Model is its own character.
+    if typeof(plr) == "Instance" and plr:IsA("Model") then
+        return plr
+    end
     -- 1. Standard property (works on most games)
     local char = plr.Character
     if char then return char end
@@ -1772,6 +1966,75 @@ local function screenDistance(p1, p2)
     return (Vector2.new(p1.X, p1.Y) - Vector2.new(p2.X, p2.Y)).Magnitude
 end
 
+-- NPC cache ------------------------------------------------------------------
+-- Non-player Humanoid models in workspace. Rebuilt a few times a second while
+-- NPC targeting or NPC ESP is on; never includes players, the local character,
+-- or models nested inside another Humanoid model (avoids duplicate rigs).
+resolvedCaches.npcCache = {}
+resolvedCaches._npcCacheAt = 0
+
+function resolvedCaches.refreshNpcCache(force)
+    local cfg = resolvedCaches.Config.NPC
+    local need = cfg and (cfg.Enabled or cfg.ESP)
+    if not need then
+        if #resolvedCaches.npcCache > 0 then resolvedCaches.npcCache = {} end
+        return
+    end
+    local now = tick()
+    if not force and (now - resolvedCaches._npcCacheAt) < 0.5 then return end
+    resolvedCaches._npcCacheAt = now
+
+    local localChar = resolvedCaches.LocalPlayer.Character
+    local list = {}
+    local seen = {}
+    -- Some games strip Player.Character or break GetPlayerFromCharacter; keep a
+    -- direct set of every known player character so those never become NPCs.
+    local playerChars = {}
+    for _, p in ipairs(resolvedCaches.Players:GetPlayers()) do
+        local pc = p.Character
+        if pc then playerChars[pc] = true end
+    end
+    for _, c in pairs(resolvedCaches.charCache or {}) do
+        if typeof(c) == "Instance" then playerChars[c] = true end
+    end
+
+    local ok, descendants = pcall(function() return workspace:GetDescendants() end)
+    if not ok or not descendants then return end
+
+    for _, obj in ipairs(descendants) do
+        if obj:IsA("Model")
+            and obj ~= localChar
+            and not playerChars[obj]
+            and not (localChar and obj:IsDescendantOf(localChar))
+            and obj:FindFirstChildOfClass("Humanoid")
+        then
+            -- Skip nested rigs (a Model inside another Humanoid model) and
+            -- anything parented under the camera (viewmodels).
+            local skip = false
+            local anc = obj.Parent
+            while anc and anc ~= workspace do
+                if (anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid"))
+                    or anc:IsA("Camera") then
+                    skip = true
+                    break
+                end
+                anc = anc.Parent
+            end
+
+            if not skip then
+                local okOwner, owner = pcall(function()
+                    return resolvedCaches.Players:GetPlayerFromCharacter(obj)
+                end)
+                if not (okOwner and owner) and not seen[obj] then
+                    seen[obj] = true
+                    list[#list + 1] = obj
+                end
+            end
+        end
+    end
+    resolvedCaches.npcCache = list
+end
+
 -- Mouse.Hit/X can lag behind the real cursor, especially with a custom
 -- camera. GetMouseLocation is the live screen position used by Drawing.
 function resolvedCaches.getMousePos()
@@ -1837,6 +2100,17 @@ local function getAimCenter()
         return Vector2.new(vp.X / 2, vp.Y / 2)
     end
     return resolvedCaches.getMousePos()
+end
+
+-- The camera aimbot always scans (and draws its FOV) from the crosshair, not
+-- the OS cursor. GetMouseLocation can sit on a stale/inset-shifted point in
+-- locked-crosshair games, which made the aimbot snap to whoever was closest to
+-- the cursor instead of the player actually inside the FOV circle. ViewportSize
+-- and WorldToViewportPoint share the same coordinate space, so this centre is
+-- exactly where the crosshair and the target projection line up.
+local function getAimbotCenter()
+    local vp = resolvedCaches.Camera.ViewportSize
+    return Vector2.new(vp.X / 2, vp.Y / 2)
 end
 
 function resolvedCaches.getSilentAimCenter()
@@ -2567,7 +2841,9 @@ local function getRoleColor(role)
     return resolvedCaches.Config.ESP.RoleInnocentColor
 end
 
-local function updateESPFor(plr, skelDue, myPos)
+local function updateESPFor(plr, skelDue, myPos, maxDist, isNpc)
+    local npcColor = (resolvedCaches.Config.NPC and resolvedCaches.Config.NPC.Color)
+        or resolvedCaches.Config.ESP.BoxColor
     if plr == resolvedCaches.LocalPlayer then
         if resolvedCaches.espCache[plr] then resolvedCaches.destroyDrawingSet(resolvedCaches.espCache[plr]); resolvedCaches.espCache[plr] = nil end
         return
@@ -2591,7 +2867,7 @@ local function updateESPFor(plr, skelDue, myPos)
     end
 
     local dist = (myPos - root.Position).Magnitude
-    if dist > resolvedCaches.Config.ESP.MaxDistance then
+    if dist > (maxDist or resolvedCaches.Config.ESP.MaxDistance) then
         if resolvedCaches.espCache[plr] then resolvedCaches.hideSet(resolvedCaches.espCache[plr]) end
         return
     end
@@ -2627,10 +2903,10 @@ local function updateESPFor(plr, skelDue, myPos)
     local cx = (top.X + bottom.X) / 2
     local cy = top.Y
 
-    set.box.Color = resolvedCaches.Config.ESP.BoxColor
-    set.name.TextColor3 = resolvedCaches.Config.ESP.NameColor
+    set.box.Color = isNpc and npcColor or resolvedCaches.Config.ESP.BoxColor
+    set.name.TextColor3 = isNpc and npcColor or resolvedCaches.Config.ESP.NameColor
     set.hp.TextColor3 = resolvedCaches.Config.ESP.HealthColor
-    set.dist.TextColor3 = resolvedCaches.Config.ESP.NameColor
+    set.dist.TextColor3 = isNpc and npcColor or resolvedCaches.Config.ESP.NameColor
 
     if resolvedCaches.Config.ESP.BoxStyle == "3D" then
         set.box.Visible = false
@@ -2652,7 +2928,7 @@ local function updateESPFor(plr, skelDue, myPos)
             if anyVisible then
                 line.From = Vector2.new(a.X, a.Y)
                 line.To = Vector2.new(b.X, b.Y)
-                line.Color = resolvedCaches.Config.ESP.BoxColor
+                line.Color = isNpc and npcColor or resolvedCaches.Config.ESP.BoxColor
                 line.Visible = true
             else
                 line.Visible = false
@@ -2683,7 +2959,7 @@ local function updateESPFor(plr, skelDue, myPos)
             local outlines = set.skelOutline or {}
             local map = getBoneMap(char)
             local bones = getSkeletonBones(char, map)
-            local color = resolvedCaches.Config.ESP.SkeletonColor
+            local color = isNpc and npcColor or resolvedCaches.Config.ESP.SkeletonColor
 
             for i, pair in ipairs(bones) do
                 local pa = findBone(map, pair[1])
@@ -2796,7 +3072,7 @@ local function updateESPFor(plr, skelDue, myPos)
         end
         set.tracer.From = getTracerOrigin()
         set.tracer.To = Vector2.new(cx, cy + height)
-        set.tracer.Color = resolvedCaches.Config.ESP.TracerColor
+        set.tracer.Color = isNpc and npcColor or resolvedCaches.Config.ESP.TracerColor
         set.tracer.Visible = true
     elseif set.tracer then
         set.tracer.Visible = false
@@ -2835,12 +3111,13 @@ local function updateESPFor(plr, skelDue, myPos)
 
     if resolvedCaches.Config.ESP.Name or resolvedCaches.Config.ESP.Role then
         local label = plr.Name
-        local color = resolvedCaches.Config.ESP.NameColor
-        if resolvedCaches.Config.ESP.Role then
+        local color = isNpc and npcColor or resolvedCaches.Config.ESP.NameColor
+        if resolvedCaches.Config.ESP.Role and not isNpc then
             local role = getPlayerRole(plr)
             label = label .. " [" .. role .. "]"
             color = getRoleColor(role)
         end
+        if isNpc then label = "[NPC] " .. label end
         set.name.Text = label
         set.name.TextColor3 = color
         set.name.TextSize = nameSize
@@ -2870,7 +3147,12 @@ local function updateESPFor(plr, skelDue, myPos)
 end
 
 local function updateESP()
-    if not resolvedCaches.Config.ESP.Enabled then
+    local espCfg = resolvedCaches.Config.ESP
+    local npcCfg = resolvedCaches.Config.NPC
+    local espOn = espCfg.Enabled
+    local npcOn = npcCfg and npcCfg.ESP
+
+    if not espOn and not npcOn then
         for _, set in pairs(resolvedCaches.espCache) do resolvedCaches.hideSet(set) end
         return
     end
@@ -2884,14 +3166,36 @@ local function updateESP()
 
     -- One pcall already wraps this whole step in the render loop; a pcall per
     -- player here only added overhead on every ESP tick.
-    for i = 1, #resolvedCaches.cachedPlayers do
-        updateESPFor(resolvedCaches.cachedPlayers[i], skelDue, myPos)
+    if espOn then
+        for i = 1, #resolvedCaches.cachedPlayers do
+            updateESPFor(resolvedCaches.cachedPlayers[i], skelDue, myPos)
+        end
     end
 
-    for plr, set in pairs(resolvedCaches.espCache) do
-        if not plr.Parent then
+    local npcCurrent = nil
+    if npcOn then
+        npcCurrent = {}
+        local npcList = resolvedCaches.npcCache
+        for i = 1, #npcList do
+            local obj = npcList[i]
+            npcCurrent[obj] = true
+            updateESPFor(obj, skelDue, myPos, npcCfg.MaxDistance, true)
+        end
+    end
+
+    for obj, set in pairs(resolvedCaches.espCache) do
+        if not obj.Parent then
             resolvedCaches.destroyDrawingSet(set)
-            resolvedCaches.espCache[plr] = nil
+            resolvedCaches.espCache[obj] = nil
+        elseif obj:IsA("Model") then
+            -- Hide NPC sets when NPC ESP is off, or when the model dropped out
+            -- of the NPC cache (died, despawned, or lost its Humanoid).
+            if not npcOn or not (npcCurrent and npcCurrent[obj]) then
+                resolvedCaches.hideSet(set)
+            end
+        elseif not espOn then
+            -- Player ESP was turned off: hide its sets.
+            resolvedCaches.hideSet(set)
         end
     end
 end
@@ -3332,10 +3636,18 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center, useC
     local partsToCheck = {}
     local closestPartMode = useClosestPart or partName == "Closest"
 
-    for _, plr in ipairs(resolvedCaches.cachedPlayers) do
-        if plr == resolvedCaches.LocalPlayer or not isAlive(plr) or sameTeamCombat(plr) then continue end
-        local charForTarget = getCharacterOf(plr)
-        if not charForTarget then continue end
+    -- Shared per-target scan, used for players and (when enabled) NPCs.
+    local function considerTarget(targetObj, isNpc)
+        if targetObj == resolvedCaches.LocalPlayer or not isAlive(targetObj)
+            or sameTeamCombat(targetObj) then return end
+        local charForTarget = getCharacterOf(targetObj)
+        if not charForTarget then return end
+
+        local npcMax = nil
+        if isNpc then
+            local npcCfg = resolvedCaches.Config.NPC
+            npcMax = npcCfg and npcCfg.MaxDistance or nil
+        end
 
         for i = #partsToCheck, 1, -1 do partsToCheck[i] = nil end
         if closestPartMode then
@@ -3349,14 +3661,17 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center, useC
 
         local foundForPlayer = false
         for _, part in ipairs(partsToCheck) do
-            local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
-            if not okProj then continue end
-            if onScreen and screenPos.Z >= 0 then
-                local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
-                if d <= fovLimit and d < bestDist then
-                    if not requireVisible or isTargetVisible(eyePos, part.Position, charForTarget) then
-                        best, bestDist, bestPos, bestPart = plr, d, part.Position, part
-                        foundForPlayer = true
+            -- Cheap world-distance reject before the projection call for NPCs.
+            local tooFar = npcMax ~= nil and (part.Position - eyePos).Magnitude > npcMax
+            if not tooFar then
+                local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
+                if okProj and onScreen and screenPos.Z >= 0 then
+                    local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
+                    if d <= fovLimit and d < bestDist then
+                        if not requireVisible or isTargetVisible(eyePos, part.Position, charForTarget) then
+                            best, bestDist, bestPos, bestPart = targetObj, d, part.Position, part
+                            foundForPlayer = true
+                        end
                     end
                 end
             end
@@ -3364,16 +3679,19 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center, useC
 
         -- Fixed-part mode used to fail completely when Head/HRP was outside
         -- the FOV or named differently in the game. Fall back to the nearest
-        -- real body part for that player so the lock/tracer still appear.
+        -- real body part for that target so the lock/tracer still appear.
         if not foundForPlayer and not closestPartMode then
             local fallback = resolvedCaches.getTargetPartFor(charForTarget, "Closest", true, center)
             if fallback then
-                local okProj, screenPos, onScreen = pcall(function() return w2vp(fallback.Position) end)
-                if okProj and onScreen and screenPos.Z >= 0 then
-                    local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
-                    if d <= fovLimit and d < bestDist then
-                        if not requireVisible or isTargetVisible(eyePos, fallback.Position, charForTarget) then
-                            best, bestDist, bestPos, bestPart = plr, d, fallback.Position, fallback
+                local tooFar = npcMax ~= nil and (fallback.Position - eyePos).Magnitude > npcMax
+                if not tooFar then
+                    local okProj, screenPos, onScreen = pcall(function() return w2vp(fallback.Position) end)
+                    if okProj and onScreen and screenPos.Z >= 0 then
+                        local d = screenDistance(Vector2.new(screenPos.X, screenPos.Y), center)
+                        if d <= fovLimit and d < bestDist then
+                            if not requireVisible or isTargetVisible(eyePos, fallback.Position, charForTarget) then
+                                best, bestDist, bestPos, bestPart = targetObj, d, fallback.Position, fallback
+                            end
                         end
                     end
                 end
@@ -3381,8 +3699,19 @@ local function getClosestTarget(fovLimit, partName, requireVisible, center, useC
         end
     end
 
-    -- Fourth value is the numeric FOV distance. pickOrKeepTarget needs it for
-    -- the sticky-aim margin; without it, bestDist was actually bestPos (Vector3).
+    for i = 1, #resolvedCaches.cachedPlayers do
+        considerTarget(resolvedCaches.cachedPlayers[i], false)
+    end
+
+    local npcCfg = resolvedCaches.Config.NPC
+    if npcCfg and npcCfg.Enabled then
+        local npcList = resolvedCaches.npcCache
+        for i = 1, #npcList do
+            considerTarget(npcList[i], true)
+        end
+    end
+
+    -- Fourth value is the numeric FOV distance (kept for callers/back-compat).
     return best, bestPos, bestPart, bestDist
 end
 
@@ -3405,18 +3734,16 @@ local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requir
         end
     end
 
-    -- A large aim-point jump means the user deliberately turned/moved to a
-    -- different opponent. Drop the old lock instead of dragging it along.
-    if state.lastCenter and (aimCenter - state.lastCenter).Magnitude > 80 then
-        state.target = nil
-    end
-    state.lastCenter = aimCenter
-
     if not stickyEnabled then
         state.target = nil
         return best, bestPos, bestPart
     end
 
+    -- Sticky lock: once a player is acquired, stay on that exact player until
+    -- the keybind is released or the player becomes invalid (dead / gone /
+    -- teammate). No closer player, FOV drift or aim-point jump may steal the
+    -- lock, which is what the "stay on that player no matter what" toggle now
+    -- guarantees.
     if state.target then
         local plr = state.target
         local stillValid = plr.Parent and isAlive(plr) and not sameTeamCombat(plr)
@@ -3429,57 +3756,45 @@ local function pickOrKeepTarget(state, fovLimit, partName, stickyEnabled, requir
         local part = stickyChar and resolvedCaches.getTargetPartFor(stickyChar, partName, useClosestPart, aimCenter)
 
         if stillValid and part then
-            local okProj, screenPos, onScreen = pcall(function() return w2vp(part.Position) end)
-            if okProj and onScreen and screenPos.Z >= 0 then
-                local curDist = screenDistance(Vector2.new(screenPos.X, screenPos.Y), aimCenter)
-                -- Sticky must actually be the closest target now. A 1px grace
-                -- zone only prevents flicker when two players overlap; it must
-                -- never hold a dead/covered target while a new one is closer.
-                if curDist <= fovLimit and (not best or curDist <= bestDist + 1) then
-                    local okVisible = not requireVisible or isTargetVisible(
-                        resolvedCaches.Camera.CFrame.Position, part.Position, stickyChar
-                    )
-                    if okVisible then
-                        return plr, part.Position, part
-                    end
-                end
+            local okProj, screenPos = pcall(function() return w2vp(part.Position) end)
+            -- Only drop the lock if the body is actually behind the camera.
+            -- Being off to the side, outside the FOV circle, or behind cover
+            -- must not switch to another player while the key is held.
+            if okProj and screenPos.Z >= 0 then
+                return plr, part.Position, part
             end
         end
+        state.target = nil
     end
 
     state.target = best
     return best, bestPos, bestPart
 end
 
--- Flick bot: on each key press, snap the camera onto the nearest valid player
--- inside a cone and short-hold it for a frame or two before letting the normal
--- camera take over again. It deliberately does not fire or move the mouse.
+-- Flick bot: on each key press, snap the camera onto the player nearest the
+-- mouse/crosshair inside the screen FOV, then short-hold it for a frame or two
+-- before letting the normal camera take over again. It deliberately does not
+-- fire or move the mouse. Selection is screen-space distance from the live
+-- cursor (getAimCenter falls back to viewport centre in locked-crosshair games)
+-- so the flick goes to whoever is closest to the mouse, not the nearest body in
+-- 3D space or whoever sits inside a camera cone.
 local function flickAtNearest()
     local cam = resolvedCaches.Camera
     if not cam then return false end
     local cfg = resolvedCaches.Config.Flick
     local camPos = cam.CFrame.Position
-    local look = cam.CFrame.LookVector
-    local maxCos = math.cos(math.rad(math.clamp(cfg.FOV or 160, 1, 360) * 0.5))
-    local best, bestPos, bestDist = nil, nil, math.huge
+    local center = getAimCenter()
+    local useCP = cfg.TargetPart == "Closest"
+    local best, bestPos = getClosestTarget(
+        cfg.FOV or 160, cfg.TargetPart or "Head", false, center, useCP
+    )
 
-    for i = 1, #resolvedCaches.cachedPlayers do
-        local plr = resolvedCaches.cachedPlayers[i]
-        if plr ~= resolvedCaches.LocalPlayer and isAlive(plr) and not sameTeamCombat(plr) then
-            local char = getCharacterOf(plr)
-            if char then
-                local part = resolvedCaches.getTargetPartFor(char, cfg.TargetPart, cfg.TargetPart == "Closest", nil)
-                if not part then part = char:FindFirstChild("HumanoidRootPart", true) end
-                if part and part:IsA("BasePart") then
-                    local delta = part.Position - camPos
-                    local dist = delta.Magnitude
-                    if dist > 0.1 and dist <= (cfg.Range or 600) and dist < bestDist then
-                        if delta.Unit:Dot(look) >= maxCos then
-                            best, bestPos, bestDist = plr, part.Position, dist
-                        end
-                    end
-                end
-            end
+    -- FOV is a screen radius; the world-space Range still applies afterwards so
+    -- a far-away player that happens to line up with the cursor is ignored.
+    if best and bestPos then
+        local dist = (bestPos - camPos).Magnitude
+        if dist <= 0.1 or dist > (cfg.Range or 600) then
+            best, bestPos = nil, nil
         end
     end
 
@@ -3713,8 +4028,12 @@ local function ensureTargetInfoPanel()
         Parent = content,
     }, true)
     pcall(function()
-        local reg = lib.RegistryMap and lib.RegistryMap[ti.sourceLabel]
-        if reg and reg.Properties then reg.Properties.TextColor3 = 'AccentColor' end
+        if type(lib.ChangeItemTheme) == "function" then
+            lib:ChangeItemTheme(ti.sourceLabel, { TextColor3 = 'AccentColor' })
+        else
+            local reg = lib.RegistryMap and lib.RegistryMap[ti.sourceLabel]
+            if reg and reg.Properties then reg.Properties.TextColor3 = 'AccentColor' end
+        end
     end)
 
     ti.healthLabel = lib:CreateLabel({
@@ -3902,20 +4221,26 @@ local function updateTargetInfoPanel()
     ti.visibleLabel.TextColor3 = statusColor
     ti.statusDot.BackgroundColor3 = statusColor
 
-    if ti.cachedUserId ~= plr.UserId then
-        ti.cachedUserId = plr.UserId
-        ti.image.Image = ""
-        local userId = plr.UserId
-        local imageAtRequest = ti.image
-        task.spawn(function()
-            local ok, content = pcall(function()
-                return resolvedCaches.Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+    local userId = (typeof(plr) == "Instance" and plr:IsA("Player")) and plr.UserId or nil
+    if userId then
+        if ti.cachedUserId ~= userId then
+            ti.cachedUserId = userId
+            ti.image.Image = ""
+            local imageAtRequest = ti.image
+            task.spawn(function()
+                local ok, content = pcall(function()
+                    return resolvedCaches.Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+                end)
+                if ok and content and ti.cachedUserId == userId
+                    and ti.image == imageAtRequest and imageAtRequest.Parent then
+                    imageAtRequest.Image = content
+                end
             end)
-            if ok and content and ti.cachedUserId == userId
-                and ti.image == imageAtRequest and imageAtRequest.Parent then
-                imageAtRequest.Image = content
-            end
-        end)
+        end
+    elseif ti.cachedUserId ~= nil then
+        -- NPC target: no avatar, just clear whatever player image was showing.
+        ti.cachedUserId = nil
+        ti.image.Image = ""
     end
 end
 
@@ -4235,40 +4560,54 @@ end
 -- The old version did `Camera.CFrame = Camera.CFrame * scale` every frame. That
 -- scales whatever the camera currently holds, including last frame's already
 -- scaled value, so the scale compounds and the view skews/tumbles (what the
--- user saw as "aspect ratio broken"). Instead we capture the controller's clean
--- CFrame, stretch it for this frame only, then put the clean CFrame back before
--- the camera controller runs again next frame.
-local camStretchBase = nil
-local camStretchApplied = false
+-- user saw as "aspect ratio broken"). Capturing/restoring a base CFrame also
+-- fought the aimbot: the restore step wrote last frame's camera back over the
+-- aimbot's fresh write, which is why the aspect reset and the aim lock moved.
+--
+-- Now the scale is applied once, after the camera and aimbot have finished, and
+-- removed again at the very start of the next frame before the aimbot reads the
+-- camera. Undoing with the inverse matrix only removes our scale and keeps any
+-- aim the camera currently holds, so aspect and aim no longer fight.
+local camStretchMatrix = nil
 
-local function restoreCameraStretch()
-    if not camStretchApplied then return end
-    camStretchApplied = false
-    local base = camStretchBase
-    camStretchBase = nil
-    if base then
-        pcall(function() resolvedCaches.Camera.CFrame = base end)
-    end
+local function undoCameraStretch()
+    local matrix = camStretchMatrix
+    if not matrix then return end
+    camStretchMatrix = nil
+    local cam = resolvedCaches.Camera
+    if not cam then return end
+    local inv = matrix:Inverse()
+    pcall(function() cam.CFrame = cam.CFrame * inv end)
 end
-resolvedCaches.restoreCameraStretch= restoreCameraStretch
+resolvedCaches.undoCameraStretch = undoCameraStretch
+-- Kept for the unload path; this is now an inverse-undo, not a base restore.
+resolvedCaches.restoreCameraStretch = undoCameraStretch
 
 local function updateCameraStretch()
     local cfg = resolvedCaches.Config.CameraStretch
-    if not cfg.Enabled then return end
+    if not cfg.Enabled then
+        undoCameraStretch()
+        return
+    end
     local cam = resolvedCaches.Camera
     if not cam then return end
 
     local sx = math.clamp(tonumber(cfg.X) or 1, 0.1, 2)
     local sy = math.clamp(tonumber(cfg.Y) or 1, 0.1, 2)
 
+    -- Never compound if a previous frame's undo was skipped.
+    undoCameraStretch()
+
     local ok, base = pcall(function() return cam.CFrame end)
     if not ok or not base then return end
-    camStretchBase = base
 
-    local ok2 = pcall(function()
-        cam.CFrame = base * CFrame.new(0, 0, 0, sx, 0, 0, 0, sy, 0, 0, 0, 1)
+    local matrix = CFrame.new(0, 0, 0, sx, 0, 0, 0, sy, 0, 0, 0, 1)
+    local applied = pcall(function()
+        cam.CFrame = base * matrix
     end)
-    camStretchApplied = ok2
+    if applied then
+        camStretchMatrix = matrix
+    end
 end
 
 resolvedCaches.SKY_PRESETS= {
@@ -5069,52 +5408,36 @@ local function stopEmote()
     resolvedCaches.emoteTrack = nil
 end
 
+-- Build the Animation straight from the user's id. Do NOT InsertService-load or
+-- game:GetObjects the id: those pulls load foreign content into the DataModel
+-- and are what made enabling an emote reset the character on some games.
 local function resolveEmoteAnimation(id)
-    local animation = nil
-
-    local okModel, model = pcall(function() return resolvedCaches.InsertService:LoadAsset(tonumber(id)) end)
-    if okModel and model then
-        local found = model:FindFirstChildWhichIsA("Animation", true)
-        if found then
-            animation = Instance.new("Animation")
-            animation.AnimationId = found.AnimationId
-        end
-        pcall(function() model:Destroy() end)
+    local raw = tostring(id or "")
+    local numeric = raw:match("rbxassetid://(%d+)")
+        or raw:match("[?&]id=(%d+)")
+        or raw:match("^(%d+)$")
+        or raw:match("(%d+)")
+    local animation = Instance.new("Animation")
+    if numeric then
+        animation.AnimationId = "rbxassetid://" .. numeric
+    else
+        animation.AnimationId = raw
     end
-
-    if not animation then
-        local okObjs, objs = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(id)) end)
-        if okObjs and objs then
-            for _, obj in ipairs(objs) do
-                if obj:IsA("Animation") then
-                    animation = obj
-                    break
-                end
-                local found = obj:FindFirstChildWhichIsA("Animation", true)
-                if found then
-                    animation = Instance.new("Animation")
-                    animation.AnimationId = found.AnimationId
-                    break
-                end
-            end
-        end
-    end
-
-    if not animation then
-        animation = Instance.new("Animation")
-        animation.AnimationId = "rbxassetid://" .. tostring(id)
-    end
-
     return animation
 end
 
 local function loadEmote()
-    stopEmote()
-    if not (resolvedCaches.Config.Emote.Enabled and resolvedCaches.Config.Emote.Id ~= "") then return end
+    if not (resolvedCaches.Config.Emote.Enabled and resolvedCaches.Config.Emote.Id ~= "") then
+        stopEmote()
+        return
+    end
 
     local char = resolvedCaches.LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid", true)
-    if not hum then return end
+    if not hum then
+        stopEmote()
+        return
+    end
 
     local animator = hum:FindFirstChildOfClass("Animator")
     if not animator then
@@ -5122,7 +5445,10 @@ local function loadEmote()
         ok, animator = pcall(function() return hum:WaitForChild("Animator", 2) end)
         if not ok then animator = nil end
     end
-    if not animator then return end
+    if not animator then
+        stopEmote()
+        return
+    end
 
     local animation = resolveEmoteAnimation(resolvedCaches.Config.Emote.Id)
 
@@ -5132,10 +5458,15 @@ local function loadEmote()
         return
     end
 
+    -- Swap only after the new track loaded, so a bad id can never stop the
+    -- currently playing emote or leave the rig in a half-reset pose.
+    stopEmote()
+
     pcall(function() track.Priority = Enum.AnimationPriority.Action4 end)
     track.Looped = resolvedCaches.Config.Emote.Loop
     local okPlay = pcall(function() track:Play(0.1) end)
     if not okPlay then
+        pcall(function() track:Destroy() end)
         pcall(function() resolvedCaches.Library:Notify("Emote: couldn't play animation " .. tostring(resolvedCaches.Config.Emote.Id), 3) end)
         return
     end
@@ -5299,6 +5630,8 @@ local function clearModelChanger()
     state.char = nil
     state.preset = nil
     state.customId = nil
+    state.bindings = nil
+    state.scale = nil
     for inst, data in pairs(state.saved) do
         if inst.Parent then
             pcall(function()
@@ -5347,6 +5680,124 @@ local function setAvatarHidden(char, hide)
     end
 end
 
+-- Model changer helpers. The preset is fitted to the player's real body height
+-- and then every preset part is bound to the matching player body part, so the
+-- model mirrors idle/walk/attack limb movement instead of sliding rigidly.
+
+local MOVER_BODY_PART_ORDER = {
+    "HumanoidRootPart", "Head",
+    "UpperTorso", "LowerTorso", "Torso",
+    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+    "RightUpperArm", "RightLowerArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+    "Left Arm", "Right Arm", "Left Leg", "Right Leg",
+}
+
+local MOVER_PART_SYNONYMS = {
+    head = "Head",
+    torso = "UpperTorso",
+    uppertorso = "UpperTorso",
+    lowertorso = "LowerTorso",
+    humanoidrootpart = "HumanoidRootPart",
+    root = "HumanoidRootPart",
+    leftarm = "LeftUpperArm",
+    leftupperarm = "LeftUpperArm",
+    leftlowerarm = "LeftLowerArm",
+    lefthand = "LeftHand",
+    rightarm = "RightUpperArm",
+    rightupperarm = "RightUpperArm",
+    rightlowerarm = "RightLowerArm",
+    righthand = "RightHand",
+    leftleg = "LeftUpperLeg",
+    leftupperleg = "LeftUpperLeg",
+    leftlowerleg = "LeftLowerLeg",
+    leftfoot = "LeftFoot",
+    rightleg = "RightUpperLeg",
+    rightupperleg = "RightUpperLeg",
+    rightlowerleg = "RightLowerLeg",
+    rightfoot = "RightFoot",
+}
+
+local function normalizeRigPartName(name)
+    return string.lower((name or ""):gsub("[%s_%-]", ""))
+end
+
+local function collectPlayerBodyParts(char)
+    local parts, seen = {}, {}
+    for _, name in ipairs(MOVER_BODY_PART_ORDER) do
+        local p = char:FindFirstChild(name, true)
+        if p and p:IsA("BasePart") and not seen[p] then
+            seen[p] = true
+            parts[#parts + 1] = p
+        end
+    end
+    return parts
+end
+
+local function rigBodyHeight(model)
+    local head = model:FindFirstChild("Head", true)
+    local feet = model:FindFirstChild("LeftFoot", true)
+        or model:FindFirstChild("RightFoot", true)
+        or model:FindFirstChild("LeftLowerLeg", true)
+        or model:FindFirstChild("RightLowerLeg", true)
+        or model:FindFirstChild("Left Leg", true)
+        or model:FindFirstChild("Right Leg", true)
+    if head and feet and head:IsA("BasePart") and feet:IsA("BasePart") then
+        local top = head.Position.Y + head.Size.Y * 0.5
+        local bottom = feet.Position.Y - feet.Size.Y * 0.5
+        if top > bottom then return top - bottom end
+    end
+    local ok, _, size = pcall(function() return model:GetBoundingBox() end)
+    if ok and size and size.Y > 0 then return size.Y end
+    return nil
+end
+
+local function rigFeetY(char, hrp, hum)
+    local ok, cf, size = pcall(function() return char:GetBoundingBox() end)
+    if ok and cf and size then return cf.Position.Y - size.Y * 0.5 end
+    if hrp then return hrp.Position.Y - ((hum and hum.HipHeight or 2) + 0.05) end
+    return nil
+end
+
+local function buildModelBindings(char, model, playerParts)
+    local byName = {}
+    for _, p in ipairs(playerParts) do
+        local key = normalizeRigPartName(p.Name)
+        if not byName[key] then byName[key] = p end
+    end
+
+    local bindings = {}
+    for _, mp in ipairs(model:GetDescendants()) do
+        if mp:IsA("BasePart") then
+            local key = normalizeRigPartName(mp.Name)
+            local target = byName[key]
+            if not target then
+                local syn = MOVER_PART_SYNONYMS[key]
+                if syn then
+                    local cand = char:FindFirstChild(syn, true)
+                    if cand and cand:IsA("BasePart") then target = cand end
+                end
+            end
+            if not target and #playerParts > 0 then
+                local bestD = math.huge
+                for _, pp in ipairs(playerParts) do
+                    local d = (mp.Position - pp.Position).Magnitude
+                    if d < bestD then bestD, target = d, pp end
+                end
+            end
+            if target then
+                bindings[#bindings + 1] = {
+                    part = mp,
+                    target = target,
+                    offset = target.CFrame:Inverse() * mp.CFrame,
+                }
+            end
+        end
+    end
+    return bindings
+end
+
 local function rebuildModelChanger(char)
     local V = resolvedCaches.Config.Visuals
     local state = resolvedCaches.modelChanger
@@ -5364,14 +5815,21 @@ local function rebuildModelChanger(char)
     if not model then
         -- Remember the failure so updateModelChanger does not spam
         -- InsertService:LoadAsset every frame for a bad id.
-        state.failedKey = V.ModelPreset .. "|" .. tostring(V.ModelCustomId) .. "|" .. tostring(char)
+        state.failedKey = V.ModelPreset .. "|" .. tostring(V.ModelCustomId) .. "|" .. tostring(V.ModelScale) .. "|" .. tostring(char)
         state.failedAt = tick()
         return
     end
     state.failedKey = nil
 
-    -- It is a real asset model: strip anything that could run or animate, and
-    -- freeze every part so the local copy just follows the player's rig.
+    -- Wrap loose parts (some assets are a bare MeshPart) so pivot/bounding-box
+    -- helpers exist, then strip anything that could run or animate. We drive
+    -- every part's CFrame ourselves, so the parts stay anchored.
+    if not model:IsA("Model") then
+        local wrapper = Instance.new("Model")
+        model.Parent = wrapper
+        model = wrapper
+    end
+
     for _, inst in ipairs(model:GetDescendants()) do
         if inst:IsA("Script") or inst:IsA("LocalScript") or inst:IsA("Humanoid") or inst:IsA("Animator") then
             inst:Destroy()
@@ -5384,27 +5842,48 @@ local function rebuildModelChanger(char)
         end
     end
 
-    if model:IsA("Model") then
-        if not model.PrimaryPart then
-            model.PrimaryPart = model:FindFirstChildWhichIsA("BasePart", true)
-        end
-        local scale = math.clamp(V.ModelScale or 1, 0.25, 3)
-        pcall(function() model:ScaleTo(scale) end)
+    if not model.PrimaryPart then
+        model.PrimaryPart = model:FindFirstChildWhichIsA("BasePart", true)
     end
 
-    local yOffset = 0
-    if model:IsA("Model") then
-        -- Lift by the gap between the model's pivot and the bottom of its
-        -- bounding box, so the asset's feet land on the player's feet whether
-        -- the model was authored centered or standing on its origin.
-        local ok, bboxCF, size = pcall(function() return model:GetBoundingBox() end)
-        if ok and bboxCF and size then
-            local pivotY = model:GetPivot().Position.Y
-            yOffset = pivotY - (bboxCF.Position.Y - size.Y * 0.5)
-        end
+    -- Exact-size fit. Reset to native scale, measure the model's body height,
+    -- then scale it to the player's body height. ModelScale is now a multiplier
+    -- where 1 = exactly the player's size.
+    pcall(function() model:ScaleTo(1) end)
+    local playerParts = collectPlayerBodyParts(char)
+    local playerHeight = rigBodyHeight(char)
+    local modelHeight = rigBodyHeight(model)
+    local userScale = math.clamp(tonumber(V.ModelScale) or 1, 0.1, 5)
+    local fit = userScale
+    if playerHeight and modelHeight and modelHeight > 0.05 then
+        fit = (playerHeight / modelHeight) * userScale
     end
-    state.yOffset = yOffset
+    fit = math.clamp(fit, 0.05, 20)
+    pcall(function() model:ScaleTo(fit) end)
+
+    -- Align the scaled model onto the player before binding, so nearest-part
+    -- matching lines up with the real body and the offsets start from the
+    -- player's current pose.
+    local hrp = char:FindFirstChild("HumanoidRootPart", true)
+    local hum = char:FindFirstChildOfClass("Humanoid", true)
+    if hrp then
+        local feetY = rigFeetY(char, hrp, hum) or (hrp.Position.Y - 3)
+        local pivot = model:GetPivot()
+        local okB, bcf, bsz = pcall(function() return model:GetBoundingBox() end)
+        local bottomY = (okB and bcf and bsz) and (bcf.Position.Y - bsz.Y * 0.5) or pivot.Position.Y
+        local targetPivotY = feetY + (pivot.Position.Y - bottomY)
+        local look = hrp.CFrame.LookVector
+        look = Vector3.new(look.X, 0, look.Z)
+        if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+        look = look.Unit
+        local targetPos = Vector3.new(hrp.Position.X, targetPivotY, hrp.Position.Z)
+        pcall(function() model:PivotTo(CFrame.lookAt(targetPos, targetPos + look)) end)
+    end
+
+    state.bindings = buildModelBindings(char, model, playerParts)
+    state.yOffset = 0
     state.procedural = false
+    state.scale = V.ModelScale
 
     model.Parent = resolvedCaches.ensureChamsFolder()
     state.model = model
@@ -5419,7 +5898,7 @@ local function updateModelChanger()
     local V = resolvedCaches.Config.Visuals
     local state = resolvedCaches.modelChanger
     if not V.ModelEnabled or V.ModelPreset == "None" then
-        if state.model or next(state.saved) then clearModelChanger() end
+        if state.model or next(state.saved) or state.bindings then clearModelChanger() end
         return
     end
 
@@ -5429,10 +5908,11 @@ local function updateModelChanger()
         return
     end
 
-    local key = V.ModelPreset .. "|" .. tostring(V.ModelCustomId) .. "|" .. tostring(char)
+    local key = V.ModelPreset .. "|" .. tostring(V.ModelCustomId) .. "|" .. tostring(V.ModelScale) .. "|" .. tostring(char)
     local needsRebuild = state.char ~= char
         or state.preset ~= V.ModelPreset
         or (V.ModelPreset == "Custom" and state.customId ~= V.ModelCustomId)
+        or state.scale ~= V.ModelScale
         or not (state.model and state.model.Parent)
     if needsRebuild then
         -- On a failed build (usually an invalid Custom asset id) retry at most
@@ -5446,18 +5926,30 @@ local function updateModelChanger()
     end
 
     local model = state.model
+    local bindings = state.bindings
+    if bindings and #bindings > 0 then
+        -- Mirror the player's animated rig: each preset part keeps a fixed
+        -- offset from its bound player part, so limbs/walk/attacks carry over.
+        for i = 1, #bindings do
+            local b = bindings[i]
+            local part, target = b.part, b.target
+            if part and part.Parent and target and target.Parent then
+                part.CFrame = target.CFrame * b.offset
+            end
+        end
+        return
+    end
 
+    -- Fallback for a single-part / unrigged model: rigid follow at the feet.
     local hrp = char:FindFirstChild("HumanoidRootPart", true)
     local hum = char:FindFirstChildOfClass("Humanoid", true)
     if not hrp then return end
     local hip = (hum and hum.HipHeight or 2) + 0.05
     local feet = hrp.Position - Vector3.new(0, hip, 0)
-
     local look = hrp.CFrame.LookVector
     look = Vector3.new(look.X, 0, look.Z)
     if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
     look = look.Unit
-
     local target = feet + Vector3.new(0, state.yOffset or 0, 0)
     pcall(function() model:PivotTo(CFrame.lookAt(target, target + look)) end)
 end
@@ -5942,7 +6434,7 @@ local function updateAimbot()
     local targetPlr, targetPos, targetPart = pickOrKeepTarget(
         resolvedCaches.aimStickyState, resolvedCaches.Config.Aimbot.FOV,
         resolvedCaches.Config.Aimbot.TargetPart, resolvedCaches.Config.Aimbot.StickyAim,
-        resolvedCaches.Config.Aimbot.VisibleCheck, getAimCenter(),
+        resolvedCaches.Config.Aimbot.VisibleCheck, getAimbotCenter(),
         resolvedCaches.Config.Aimbot.UseClosestPart
     )
     resolvedCaches.setCombatTarget(resolvedCaches.aimbotTarget, targetPlr, targetPos, targetPart)
@@ -6110,7 +6602,9 @@ local function setupFovCircle()
 end
 
 local function updateFovCircle()
-    local center = resolvedCaches.getMousePos()
+    -- Draw the circle at the exact point the aimbot scans from (the crosshair),
+    -- so what you see in the FOV is what actually gets targeted.
+    local center = getAimbotCenter()
 
     local show = resolvedCaches.fovCircle
         and resolvedCaches.Config.Aimbot.ShowFOVCircle
@@ -6121,8 +6615,6 @@ local function updateFovCircle()
         return
     end
     resolvedCaches.fovCircle.Radius = resolvedCaches.Config.Aimbot.FOV
-    -- Draw at the live cursor, never screen center, so the circle sits
-    -- exactly where cursor-based targeting looks for enemies.
     resolvedCaches.fovCircle.Position = center
     resolvedCaches.fovCircle.Color = resolvedCaches.Config.Aimbot.CircleColor
     resolvedCaches.fovCircle.Visible = true
@@ -6130,7 +6622,8 @@ local function updateFovCircle()
 end
 
 local function updateSilentFovCircle()
-    local center = resolvedCaches.getMousePos()
+    -- Mirror the silent-aim scan centre so its circle matches its targeting.
+    local center = resolvedCaches.getSilentAimCenter()
 
     local show = resolvedCaches.silentFovCircle
         and resolvedCaches.Config.SilentAim.ShowFOVCircle
@@ -6336,6 +6829,9 @@ end
 -- finds no target. Stored on resolvedCaches to avoid new top-level locals
 -- (Luau main chunk cap is 200).
 function resolvedCaches.oldSilentGetCharacterOf(plr)
+    if typeof(plr) == "Instance" and plr:IsA("Model") then
+        return plr
+    end
     local char = plr.Character
     if char then return char end
     char = resolvedCaches.charCache[plr]
@@ -6482,19 +6978,10 @@ local function updateSilentAim()
     local mouseCenter = resolvedCaches._triggerMouseCenter or resolvedCaches.getSilentAimCenter()
     local useCP = resolvedCaches.Config.SilentAim.UseClosestPart
         or resolvedCaches.Config.SilentAim.TargetPart == "Closest"
-    local targetPlr, pos, part
-    if useCP then
-        targetPlr, pos, part = getClosestTarget(
-            resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
-            resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, true
-        )
-        resolvedCaches.silentStickyState.target = targetPlr
-    else
-        targetPlr, pos, part = pickOrKeepTarget(
-            resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
-            resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, useCP
-        )
-    end
+    local targetPlr, pos, part = pickOrKeepTarget(
+        resolvedCaches.silentStickyState, resolvedCaches.Config.SilentAim.FOV, resolvedCaches.Config.SilentAim.TargetPart,
+        resolvedCaches.Config.SilentAim.StickyAim, resolvedCaches.Config.SilentAim.VisibleCheck, mouseCenter, useCP
+    )
 
     resolvedCaches.saLog("SHARED",
         (useCP and "closest" or "sticky") .. " center=" .. tostring(mouseCenter)
@@ -6778,46 +7265,51 @@ local function getEquippedTool()
     return nil
 end
 
--- Always read the real Roblox Mouse object first. UIS:GetMouseLocation can sit
--- at the viewport center while shift-lock is active, which made the trigger
--- bot aim at the middle of the screen instead of the player's cursor.
+-- Scan from the same point the shot should go through. getAimCenter returns
+-- the live cursor normally and the viewport centre in locked-crosshair games,
+-- so the trigger and the aimbot agree on where the crosshair actually is.
+-- LocalMouse.X/Y was unreliable here (it can report a stale/inset corner point).
 local function getTriggerMousePos()
-    local ok, x, y = pcall(function()
-        return resolvedCaches.LocalMouse.X, resolvedCaches.LocalMouse.Y
-    end)
-    if ok and type(x) == "number" and type(y) == "number" then
-        return Vector2.new(x, y)
-    end
+    local center = getAimCenter()
+    if center then return Vector2.new(center.X, center.Y) end
     return resolvedCaches.getMousePos()
 end
 
--- Fire an actual left mouse press. The executor helpers are tried first,
--- then a real MB1 signal, then VirtualInputManager. Tool:Activate is only a
--- fallback for games that ignore mouse input entirely.
+-- Fire an actual left mouse press. A real executor click is tried first, then
+-- VirtualInputManager (a genuine input event), then firesignal as a last-ditch
+-- compatibility path. The old order tried firesignal first, but that only
+-- triggers Lua connections; Roblox's own mouse handling ignores it, which is
+-- why the trigger bot could look enabled and never shoot.
 local function fireTriggerMouse(clickPos, tool)
     resolvedCaches._normalTriggerFiring = true
     resolvedCaches.sprintShotWindow(0.25)
     local fired = false
+    local x = math.floor(clickPos.X + 0.5)
+    local y = math.floor(clickPos.Y + 0.5)
 
-    if type(mouse1press) == "function" and type(mouse1release) == "function" then
+    if type(mouse1click) == "function" then
+        fired = pcall(mouse1click)
+    end
+    if not fired and type(mouse1press) == "function" and type(mouse1release) == "function" then
         fired = pcall(function()
             mouse1press()
             mouse1release()
         end)
-    elseif type(mouse1click) == "function" then
-        fired = pcall(mouse1click)
-    elseif type(firesignal) == "function" then
-        fired = pcall(function()
-            firesignal(resolvedCaches.LocalMouse.Button1Down)
-        end)
-    else
+    end
+    if not fired then
         fired = pcall(function()
             local vim = game:GetService("VirtualInputManager")
-            vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, true, game, 1)
-            vim:SendMouseButtonEvent(clickPos.X, clickPos.Y, 0, false, game, 1)
+            vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+            vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
         end)
     end
-
+    if not fired and type(firesignal) == "function" then
+        fired = pcall(function()
+            firesignal(resolvedCaches.LocalMouse.Button1Down)
+            firesignal(resolvedCaches.LocalMouse.Button1Up)
+            firesignal(resolvedCaches.LocalMouse.Button1Click)
+        end)
+    end
     if not fired and tool then
         fired = pcall(function() tool:Activate() end)
     end
@@ -6826,8 +7318,9 @@ local function fireTriggerMouse(clickPos, tool)
     return fired
 end
 
--- Both trigger bots scan from the live mouse position. Normal uses an actual
--- MB1 click; Silent uses the Silent Aim target/fire path with the same cursor.
+-- Both trigger bots scan from the shared crosshair/cursor point. Normal uses an
+-- actual MB1 click; Silent uses the Silent Aim target/fire path with the same
+-- point.
 local function updateTriggerBots()
     if resolvedCaches.menuIsOpen() then return end
     local now = tick()
@@ -7722,6 +8215,91 @@ resolvedCaches.Window= resolvedCaches.Library:CreateWindow({
     MenuFadeTime = 0.2,
 })
 
+-- Force the Kiwisense HUD ScreenGui to exist before the menu builds its tabs,
+-- so the target HUD / ESP layering is stable from the first frame.
+if resolvedCaches.usingKiwisense then
+    pcall(function() local _ = resolvedCaches.Library.ScreenGui end)
+end
+
+-- The watermark and keybind list are library-owned HUD elements. The keybind
+-- list has to exist before any keybind component is built, otherwise the
+-- library never registers the binds into it. Creation is retried only once per
+-- element so a transient failure cannot duplicate the panel.
+resolvedCaches.watermark = nil
+resolvedCaches.keybindList = nil
+resolvedCaches._hudInit = { watermark = false, keybindList = false }
+
+resolvedCaches.ensureHudObjects = function()
+    if not resolvedCaches.usingKiwisense then return end
+    local K = resolvedCaches.Kiwisense
+    if not K then return end
+
+    if not resolvedCaches._hudInit.watermark and type(K.Watermark) == "function" then
+        resolvedCaches._hudInit.watermark = true
+        local ok, wm = pcall(function()
+            return K:Watermark("scammerhook.lmao", "135215559087473")
+        end)
+        if ok then resolvedCaches.watermark = wm end
+    end
+
+    if not resolvedCaches._hudInit.keybindList and type(K.KeybindsList) == "function" then
+        resolvedCaches._hudInit.keybindList = true
+        local ok, kl = pcall(function() return K:KeybindsList() end)
+        if ok then resolvedCaches.keybindList = kl end
+    end
+end
+
+resolvedCaches.applyKeybindListVisibility = function(visible)
+    visible = visible and true or false
+    if resolvedCaches.usingKiwisense then
+        resolvedCaches.ensureHudObjects()
+        local kl = resolvedCaches.keybindList
+        if kl and type(kl.SetVisibility) == "function" then
+            pcall(function() kl:SetVisibility(visible) end)
+        end
+    else
+        pcall(function() resolvedCaches.Library.KeybindFrame.Visible = visible end)
+    end
+end
+
+resolvedCaches.applyWatermarkVisibility = function(visible)
+    visible = visible and true or false
+    if resolvedCaches.usingKiwisense then
+        resolvedCaches.ensureHudObjects()
+        local wm = resolvedCaches.watermark
+        if wm and type(wm.SetVisibility) == "function" then
+            pcall(function() wm:SetVisibility(visible) end)
+        end
+        return
+    end
+
+    local lib = resolvedCaches.Library
+    if not lib then return end
+    if visible then
+        pcall(function()
+            if type(lib.SetWatermark) == "function" then
+                lib:SetWatermark("scammerhook.lmao")
+            elseif lib.Watermark then
+                lib.Watermark.Visible = true
+            end
+            -- Linoria parks its watermark off-screen by default.
+            if lib.Watermark then
+                lib.Watermark.Position = UDim2.fromOffset(10, 10)
+            end
+        end)
+    else
+        pcall(function()
+            if type(lib.SetWatermarkVisibility) == "function" then
+                lib:SetWatermarkVisibility(false)
+            end
+        end)
+    end
+end
+
+resolvedCaches.ensureHudObjects()
+resolvedCaches.applyKeybindListVisibility(resolvedCaches.Config.Settings.ShowKeybindList ~= false)
+resolvedCaches.applyWatermarkVisibility(resolvedCaches.Config.Settings.ShowWatermark ~= false)
+
 if resolvedCaches.isMobile and not resolvedCaches.usingKiwisense then
     task.defer(function()
         -- Scale the real Linoria window (Window.Holder is the Outer frame).
@@ -7860,6 +8438,7 @@ resolvedCaches.Tabs= {
     Movement  = resolvedCaches.Window:AddTab("Movement"),
     Misc      = resolvedCaches.Window:AddTab("Misc"),
     World     = resolvedCaches.Window:AddTab("World"),
+    NPC       = resolvedCaches.Window:AddTab("NPC"),
     Config    = resolvedCaches.Window:AddTab("Config"),
 }
 
@@ -7954,7 +8533,7 @@ resolvedCaches.ESPBox:AddToggle("ESPTeamCheck", {
 })
 resolvedCaches.ESPBox:AddSlider("ESPMaxDistance", {
     Text = "Max Distance", Default = resolvedCaches.Config.ESP.MaxDistance,
-    Min = 100, Max = 5000, Rounding = 0, Compact = true,
+    Min = 100, Max = 100000, Rounding = 0, Compact = true,
     Callback = function(v) resolvedCaches.Config.ESP.MaxDistance = v end,
 })
 resolvedCaches.LabelRefs.ESPBoxColor = resolvedCaches.ESPBox:AddLabel("Box Color")
@@ -8933,6 +9512,41 @@ resolvedCaches.TriggerBox:AddToggle("SilentTriggerVisibleCheck", {
 })
 resolvedCaches.TriggerBox:AddLabel("Both use your live mouse cursor. Silent trigger needs Silent Aim.")
 
+resolvedCaches.NPCBox = resolvedCaches.Tabs.NPC:AddLeftGroupbox("NPC Targeting")
+resolvedCaches.NPCBox:AddToggle("NPCEnabled", {
+    Text = "Enable NPC Targeting", Default = resolvedCaches.Config.NPC.Enabled,
+    Callback = function(v)
+        resolvedCaches.Config.NPC.Enabled = v
+        sv({"NPCMaxDistance"}, v or resolvedCaches.Config.NPC.ESP)
+        resolvedCaches.refreshNpcCache(true)
+    end,
+})
+resolvedCaches.NPCBox:AddToggle("NPCEspEnabled", {
+    Text = "NPC ESP", Default = resolvedCaches.Config.NPC.ESP,
+    Callback = function(v)
+        resolvedCaches.Config.NPC.ESP = v
+        sv({"NPCMaxDistance"}, v or resolvedCaches.Config.NPC.Enabled)
+        sr({"NPCColor"}, v)
+        resolvedCaches.refreshNpcCache(true)
+    end,
+})
+resolvedCaches.NPCBox:AddSlider("NPCMaxDistance", {
+    Text = "Max Distance", Default = resolvedCaches.Config.NPC.MaxDistance,
+    Min = 100, Max = 100000, Rounding = 0, Compact = true,
+    Callback = function(v) resolvedCaches.Config.NPC.MaxDistance = v end,
+})
+resolvedCaches.LabelRefs.NPCColor = resolvedCaches.NPCBox:AddLabel("NPC Color")
+resolvedCaches.LabelRefs.NPCColor:AddColorPicker("NPCColor", {
+    Default = resolvedCaches.Config.NPC.Color, Title = "NPC Color",
+    Callback = function(v) resolvedCaches.Config.NPC.Color = v end,
+})
+resolvedCaches.NPCBox:AddLabel("Adds non-player Humanoids to Aimbot, Silent Aim, Flick Bot and Trigger Bot.")
+
+resolvedCaches.NPCInfoBox = resolvedCaches.Tabs.NPC:AddRightGroupbox("How It Works")
+resolvedCaches.NPCInfoBox:AddLabel("Targeting stacks NPCs on top of players.")
+resolvedCaches.NPCInfoBox:AddLabel("NPC ESP follows your Visuals > ESP box/name/health/distance toggles.")
+resolvedCaches.NPCInfoBox:AddLabel("Tracers follow the global ESP tracer toggle.")
+
 resolvedCaches.EmoteBox= resolvedCaches.Tabs.Misc:AddLeftGroupbox("Emote")
 resolvedCaches.EmoteBox:AddToggle("EmoteEnabled", {
     Text = "Enable Emote", Default = resolvedCaches.Config.Emote.Enabled,
@@ -9380,7 +9994,14 @@ resolvedCaches.MenuBox:AddToggle("SettingsShowKeybindList", {
     Text = "Show Keybind List", Default = resolvedCaches.Config.Settings.ShowKeybindList,
     Callback = function(v)
         resolvedCaches.Config.Settings.ShowKeybindList = v
-        pcall(function() resolvedCaches.Library.KeybindFrame.Visible = v end)
+        resolvedCaches.applyKeybindListVisibility(v)
+    end,
+})
+resolvedCaches.MenuBox:AddToggle("SettingsShowWatermark", {
+    Text = "Show Watermark", Default = resolvedCaches.Config.Settings.ShowWatermark ~= false,
+    Callback = function(v)
+        resolvedCaches.Config.Settings.ShowWatermark = v
+        resolvedCaches.applyWatermarkVisibility(v)
     end,
 })
 
@@ -9520,6 +10141,78 @@ if resolvedCaches.usingKiwisense then
         end,
     })
 
+    -- Kiwisense menu theme editor. The preset dropdown only stages a choice;
+    -- the Apply button commits it so loading a config never re-applies a preset
+    -- over the saved custom colours.
+    local ThemeBox = resolvedCaches.Tabs.Config:AddRightGroupbox("Menu Theme")
+    local themeKeys = {
+        "Background", "Inline", "Shadow", "Text", "Image",
+        "Dark Gradient", "Inactive Text", "Element", "Accent", "Border",
+    }
+    local themeLabels = {
+        Background = "Background",
+        Inline = "Panel",
+        Shadow = "Shadow",
+        Text = "Text",
+        Image = "Image",
+        ["Dark Gradient"] = "Gradient",
+        ["Inactive Text"] = "Inactive Text",
+        Element = "Element",
+        Accent = "Accent",
+        Border = "Border",
+    }
+    local themePickers = {}
+    local applyingTheme = false
+
+    local presetNames = {}
+    for name in pairs(K.Themes or {}) do presetNames[#presetNames + 1] = name end
+    table.sort(presetNames)
+    if #presetNames == 0 then presetNames = { "Preset" } end
+    local selectedPreset = (K.Themes and K.Themes["Preset"]) and "Preset" or presetNames[1]
+
+    ThemeBox:AddDropdown("MenuThemePreset", {
+        Text = "Theme Preset",
+        Values = presetNames,
+        Default = selectedPreset,
+        Callback = function(v) selectedPreset = v end,
+    })
+
+    local function applyPreset(name)
+        local preset = K.Themes and K.Themes[name]
+        if not preset then return end
+        applyingTheme = true
+        for key, color in pairs(preset) do
+            if K.Theme and color then
+                pcall(function() K:ChangeTheme(key, color) end)
+                local picker = themePickers[key]
+                if picker then pcall(function() picker:Set(color, 0) end) end
+            end
+        end
+        applyingTheme = false
+    end
+
+    ThemeBox:AddButton({
+        Text = "Apply Preset",
+        Func = function() applyPreset(selectedPreset) end,
+    })
+    ThemeBox:AddButton({
+        Text = "Reset To Preset",
+        Func = function() applyPreset("Preset") end,
+    })
+
+    for i, key in ipairs(themeKeys) do
+        local row = ThemeBox:AddLabel(themeLabels[key] or key)
+        themePickers[key] = row:AddColorPicker("MenuTheme_" .. i, {
+            Title = key,
+            Default = (K.Theme and K.Theme[key]) or Color3.new(1, 1, 1),
+            Alpha = 0,
+            Callback = function(color)
+                if applyingTheme or not color or not K.Theme then return end
+                pcall(function() K:ChangeTheme(key, color) end)
+            end,
+        })
+    end
+
     -- Load the autoload payload now (Kiwisense's own Init is never called).
     pcall(function()
         if isfile and isfile(autoPath()) then
@@ -9566,11 +10259,9 @@ if isfile and isfile(teleportSnapshotPath()) then
     pcall(function() delfile(teleportSnapshotPath()) end)
 end
 
--- Linoria creates the floating keybind panel hidden. Apply the saved setting
--- after config load so it actually appears when enabled.
-pcall(function()
-    resolvedCaches.Library.KeybindFrame.Visible = resolvedCaches.Config.Settings.ShowKeybindList
-end)
+-- Both libraries create the floating keybind panel hidden. Apply the saved
+-- setting after config load so it actually appears when enabled.
+resolvedCaches.applyKeybindListVisibility(resolvedCaches.Config.Settings.ShowKeybindList ~= false)
 
 task.defer(function()
     sv({"ESPBoxStyle","ESPSkeleton","ESPRole","ESPChinaHat","ESPTracers","ESPTracerPosition","ESPName","ESPHealth","ESPHealthBar","ESPDistance","ESPTeamCheck","ESPMaxDistance"}, resolvedCaches.Config.ESP.Enabled)
@@ -9605,6 +10296,9 @@ task.defer(function()
     sr({"AimbotKey","AimbotCircleColor","AimbotFillColor","AimbotFillGradientColor"}, resolvedCaches.Config.Aimbot.Enabled)
     sv({"FlickFOV","FlickRange","FlickTargetPart","FlickHold"}, resolvedCaches.Config.Flick.Enabled)
     sr({"FlickKey"}, resolvedCaches.Config.Flick.Enabled)
+    local npcUiOn = resolvedCaches.Config.NPC.Enabled or resolvedCaches.Config.NPC.ESP
+    sv({"NPCMaxDistance"}, npcUiOn)
+    sr({"NPCColor"}, resolvedCaches.Config.NPC.ESP)
     sv({"AAMode","AASpeed","AADesyncRange","AADesyncInterval","AAPositionJitter","AAPositionJitterStrength","AAPositionJitterInterval"}, resolvedCaches.Config.AntiAim.Enabled)
     sv({"SilentAlwaysOn","SilentStealthMode","SilentWallbang","SilentStickyAim","SilentTargetPart","SilentUseClosestPart","SilentMethod","SilentRange","SilentHitChance","SilentPrediction","SilentSmoothness","SilentVisibleCheck","SilentLookAtTarget","SilentFOV","SilentShowFOV","SilentFillFOV","SilentGradientFill","SilentRainbowFill","SilentRainbowSpeed","SilentFillTransparency"}, resolvedCaches.Config.SilentAim.Enabled)
     sr({"SilentKey","SilentCircleColor","SilentFillColor","SilentFillGradientColor"}, resolvedCaches.Config.SilentAim.Enabled)
@@ -9628,7 +10322,7 @@ task.defer(function()
 end)
 resolvedCaches.loadLog("menu built + saved settings loaded")
 
-resolvedCaches.Library:SetWatermarkVisibility(false)
+resolvedCaches.applyWatermarkVisibility(resolvedCaches.Config.Settings.ShowWatermark ~= false)
 
 resolvedCaches.mobileGui = nil
 if resolvedCaches.isMobile then
@@ -9759,6 +10453,11 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
     resolvedCaches.Camera = workspace.CurrentCamera
     resolvedCaches.rigLookWanted = false
 
+    -- Remove last frame's aspect scale before anything reads the camera, so the
+    -- aimbot (and the game camera) always work from an unscaled CFrame.
+    safeStep("undoCameraStretch", resolvedCaches.undoCameraStretch)
+    -- Refresh the non-player Humanoid list before combat targeting reads it.
+    safeStep("refreshNpcCache", resolvedCaches.refreshNpcCache)
     safeStep("updateHeldKeys", updateHeldKeys)
     safeStep("updateCameraFOV", updateCameraFOV)
     safeStep("updateAimbot", updateAimbot)
@@ -9828,16 +10527,10 @@ resolvedCaches.RunService:BindToRenderStep(
     Enum.RenderPriority.Camera.Value + 1,
     function() safeStep("updateFlickBot", resolvedCaches.updateFlickBot) end
 )
--- Aspect ratio / camera stretch. Restore runs just before the camera script so
--- it always reads its own clean CFrame; apply runs just after the camera (and
--- after the flick bot) so the scaled CFrame is what actually renders.
-resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME = "BrutalPvP_CameraStretchRestore"
+-- Aspect ratio / camera stretch. The scale is applied just after the camera
+-- (and flick bot) so the scaled CFrame is what renders. It is undone at the
+-- start of the next render frame, before the aimbot reads the camera.
 resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME = "BrutalPvP_CameraStretchApply"
-resolvedCaches.RunService:BindToRenderStep(
-    resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME,
-    Enum.RenderPriority.Camera.Value - 1,
-    function() safeStep("restoreCameraStretch", resolvedCaches.restoreCameraStretch) end
-)
 resolvedCaches.RunService:BindToRenderStep(
     resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME,
     Enum.RenderPriority.Camera.Value + 2,
@@ -9988,6 +10681,7 @@ local function Unload()
     end)
     pcall(function() if resolvedCaches.restoreCameraStretch then resolvedCaches.restoreCameraStretch() end end)
     pcall(function() if resolvedCaches.espScreenGui then resolvedCaches.espScreenGui:Destroy() end end)
+    pcall(function() if resolvedCaches.hudScreenGui then resolvedCaches.hudScreenGui:Destroy() end end)
     pcall(function() if resolvedCaches._windowDragHandle then resolvedCaches._windowDragHandle:Destroy() end end)
     pcall(function() if resolvedCaches._windowDragMoveConn then resolvedCaches._windowDragMoveConn:Disconnect() end end)
     pcall(function() if resolvedCaches._windowDragEndConn then resolvedCaches._windowDragEndConn:Disconnect() end end)

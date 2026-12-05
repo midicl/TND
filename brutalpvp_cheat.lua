@@ -513,6 +513,37 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
     local ready = {}
     local windowRef = nil
 
+    -- Kiwisense defaults every tab/section to the same icon asset, which made
+    -- the whole menu look like a wall of identical squares. These are verified
+    -- Creator Store image assets from Kiwisense's own example; tabs get a
+    -- deliberate icon and sections get a stable per-name icon from the pool.
+    local ICONS = {
+        "111178525804834", "115907015044719", "136623465713368",
+        "109463522861706", "137300573942266", "111386589037485",
+        "126028986879491", "103174889897193", "135799335731002",
+        "96491224522405", "103863157706913", "137623872962804",
+        "116339777575852", "97118059177470", "93007870315593",
+        "130045183204879",
+    }
+    local TAB_ICONS = {
+        Visuals   = "115907015044719",
+        Effects   = "135799335731002",
+        Cosmetics = "103863157706913",
+        Combat    = "111386589037485",
+        Movement  = "109463522861706",
+        Misc      = "136623465713368",
+        World     = "137623872962804",
+        Config    = "137300573942266",
+    }
+    local function iconForName(name)
+        if TAB_ICONS[name] then return TAB_ICONS[name] end
+        local sum = #tostring(name or "?")
+        for i = 1, #tostring(name or "?") do
+            sum = sum + string.byte(tostring(name), i)
+        end
+        return ICONS[(sum % #ICONS) + 1]
+    end
+
     local function optTable()
         getgenv().Options = getgenv().Options or {}
         return getgenv().Options
@@ -602,7 +633,7 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
     function A:LoadConfig(config) return K:LoadConfig(config) end
 
     local function makeSection(page, name, side)
-        local sec = page:Section({ Name = name, Side = side })
+        local sec = page:Section({ Name = name, Side = side, Icon = iconForName(name) })
         local gb = { _sec = sec }
 
         function gb:AddToggle(flag, o)
@@ -621,12 +652,20 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
 
         function gb:AddSlider(flag, o)
             o = o or {}
+            -- Linoria's `Rounding` is the number of decimal places, while
+            -- Kiwisense's `Decimals` is the size of one step. Passing 0 straight
+            -- through made Library:Round divide by zero (NaN), which froze
+            -- every integer slider at zero. Convert here and never pass 0.
+            local places = tonumber(o.Rounding) or 0
+            local step = 1
+            if places >= 1 then step = 10 ^ -places end
             local el = sec:Slider({
                 Name = o.Text or o.Name or flag,
                 Min = o.Min or 0,
                 Max = o.Max or 100,
                 Default = o.Default or 0,
-                Decimals = o.Rounding or 0,
+                Decimals = step,
+                Suffix = o.Suffix or "",
                 Flag = flag,
                 Callback = gate(flag, o.Callback),
             })
@@ -756,7 +795,7 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
         local facade = { _win = win }
         facade.Holder = win.Items and win.Items["MainFrame"] and win.Items["MainFrame"].Instance or nil
         function facade:AddTab(tabName)
-            local page = win:Page({ Name = tabName, Columns = 2 })
+            local page = win:Page({ Name = tabName, Icon = iconForName(tabName), Columns = 2 })
             local tab = { _page = page }
             function tab:AddLeftGroupbox(name) return makeSection(page, name, 1) end
             function tab:AddRightGroupbox(name) return makeSection(page, name, 2) end
@@ -793,6 +832,15 @@ local function fetchKiwisense()
         "function Label:SetVisibility%(Bool%)\n",
         "function Label:SetText(Text) Items[\"Text\"].Instance.Text = tostring(Text) end\nfunction Label:SetVisibility(Bool)\n",
         1)
+    -- Kiwisense's keybind input check was written as
+    --   A == Key or B == Key and not Value == "None"
+    -- Lua binds `and` tighter than `or`, so the "None" guard only applied to
+    -- the second half and `not Value` is always false. Mouse-button binds
+    -- (the default Aimbot/Silent keys) therefore never toggled state. Replace
+    -- both copies with a correctly grouped check.
+    local keyCond = 'tostring%(Input%.KeyCode%)%s*==%s*Keybind%.Key%s*or%s*tostring%(Input%.UserInputType%)%s*==%s*Keybind%.Key%s*and%s*not%s*Keybind%.Value%s*==%s*"None"'
+    source = string.gsub(source, keyCond,
+        '(Keybind.Value ~= "None") and (tostring(Input.KeyCode) == Keybind.Key or tostring(Input.UserInputType) == Keybind.Key)')
     local chunk = loadstring(source)
     if not chunk then return nil end
     local ok, library = pcall(chunk)
@@ -1931,54 +1979,135 @@ end
 
 resolvedCaches.ESP_FONT= (Drawing.Fonts and Drawing.Fonts.Plex) or 2
 
+-- Drawing text only exposes Roblox's four built-in fonts, so the ESP name,
+-- health and distance labels are real TextLabels instead. That lets us use the
+-- Gotham family (SemiBold) and a gradient health bar. The box, tracer and
+-- skeleton stay as Drawing objects.
+local function espGothamFont()
+    local ok, font = pcall(function()
+        return Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Normal)
+    end)
+    if ok and font then return font end
+    return nil
+end
+resolvedCaches.ESP_GOTHAM= espGothamFont()
+
+local function espScreenGui()
+    local gui = resolvedCaches.espScreenGui
+    if gui and gui.Parent then return gui end
+    gui = Instance.new("ScreenGui")
+    gui.Name = "scammerhook_esp"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local parent
+    pcall(function()
+        if gethui then parent = gethui() end
+    end)
+    if not parent then
+        parent = resolvedCaches.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    end
+    if not parent then
+        pcall(function() parent = game:GetService("CoreGui") end)
+    end
+    gui.Parent = parent
+    resolvedCaches.espScreenGui = gui
+    return gui
+end
+
+local function espTextLabel(parent, size, anchorY)
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Active = false
+    label.AnchorPoint = Vector2.new(0.5, anchorY)
+    label.AutomaticSize = Enum.AutomaticSize.XY
+    label.Size = UDim2.fromOffset(0, 0)
+    label.Font = Enum.Font.Gotham
+    if resolvedCaches.ESP_GOTHAM then label.FontFace = resolvedCaches.ESP_GOTHAM end
+    label.TextColor3 = Color3.fromRGB(255, 255, 255)
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextStrokeTransparency = 0.25
+    label.TextSize = size
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.ZIndex = 2
+    label.Visible = false
+    label.Parent = parent
+    return label
+end
+
 local function newDrawingSet()
     local box = Drawing.new("Square")
     box.Thickness = 1
     box.Filled = false
     box.Visible = false
 
-    local name = Drawing.new("Text")
-    name.Size = 14
-    name.Center = true
-    name.Outline = true
-    name.Font = resolvedCaches.ESP_FONT
-    name.Visible = false
+    local container = Instance.new("Frame")
+    container.Name = "esp"
+    container.BackgroundTransparency = 1
+    container.BorderSizePixel = 0
+    container.Active = false
+    container.Size = UDim2.fromScale(1, 1)
+    container.Position = UDim2.fromOffset(0, 0)
+    -- The container stays visible (it is fully transparent); the individual
+    -- labels/bar are toggled per frame. A false container would hide its
+    -- children even after updateESPFor marks them visible.
+    container.Visible = true
+    container.Parent = espScreenGui()
 
-    local hp = Drawing.new("Text")
-    hp.Size = 13
-    hp.Center = true
-    hp.Outline = true
-    hp.Font = resolvedCaches.ESP_FONT
-    hp.Visible = false
+    local name = espTextLabel(container, 14, 1)
+    local hp = espTextLabel(container, 13, 0)
+    local dist = espTextLabel(container, 13, 0)
 
-    local dist = Drawing.new("Text")
-    dist.Size = 13
-    dist.Center = true
-    dist.Outline = true
-    dist.Font = resolvedCaches.ESP_FONT
-    dist.Visible = false
-
-    local hpBarBg = Drawing.new("Square")
-    hpBarBg.Filled = true
-    hpBarBg.Color = Color3.fromRGB(0, 0, 0)
-    hpBarBg.Transparency = 0.5
+    local hpBarBg = Instance.new("Frame")
+    hpBarBg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    hpBarBg.BackgroundTransparency = 0.55
+    hpBarBg.BorderSizePixel = 0
+    hpBarBg.Active = false
     hpBarBg.Visible = false
+    hpBarBg.ZIndex = 1
+    hpBarBg.Parent = container
+    local bgCorner = Instance.new("UICorner")
+    bgCorner.CornerRadius = UDim.new(1, 0)
+    bgCorner.Parent = hpBarBg
 
-    local hpBar = Drawing.new("Square")
-    hpBar.Filled = true
+    local hpBar = Instance.new("Frame")
+    hpBar.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+    hpBar.BorderSizePixel = 0
+    hpBar.Active = false
     hpBar.Visible = false
+    hpBar.ZIndex = 2
+    hpBar.Parent = container
+    local fillCorner = Instance.new("UICorner")
+    fillCorner.CornerRadius = UDim.new(1, 0)
+    fillCorner.Parent = hpBar
+    local hpGradient = Instance.new("UIGradient")
+    hpGradient.Rotation = 90
+    hpGradient.Color = ColorSequence.new(Color3.fromRGB(140, 255, 140), Color3.fromRGB(0, 170, 0))
+    hpGradient.Parent = hpBar
 
-    return { box = box, name = name, hp = hp, dist = dist, hpBarBg = hpBarBg, hpBar = hpBar }
+    return {
+        box = box, name = name, hp = hp, dist = dist,
+        hpBarBg = hpBarBg, hpBar = hpBar, hpGradient = hpGradient,
+        container = container,
+    }
 end
 
 resolvedCaches.destroyDrawingSet, resolvedCaches.hideSet = nil, nil
 do
     local DRAWING_KEYS = { box = true, name = true, hp = true, dist = true, tracer = true, hpBarBg = true, hpBar = true, headCircle = true }
     local LINE_ARRAY_KEYS = { box3d = true, skel = true, skelOutline = true, chinaHat = true }
+    -- These are GuiObjects now (Gotham text + gradient bar). They live under the
+    -- per-player container, so destroying the container removes all of them.
+    local UI_KEYS = { name = true, hp = true, dist = true, hpBarBg = true, hpBar = true }
     resolvedCaches.destroyDrawingSet = function(set)
         for key, d in pairs(set) do
-            if LINE_ARRAY_KEYS[key] then
+            if key == "container" then
+                pcall(function() d:Destroy() end)
+            elseif LINE_ARRAY_KEYS[key] then
                 for _, line in ipairs(d) do pcall(function() line:Remove() end) end
+            elseif UI_KEYS[key] or key == "hpGradient" then
+                -- Removed with the container.
             elseif DRAWING_KEYS[key] then
                 pcall(function() d:Remove() end)
             end
@@ -2363,7 +2492,7 @@ local function updateHitConfirm()
                             local now = tick()
                             if now - resolvedCaches._killNotifyLastAt >= 0.5 then
                                 resolvedCaches._killNotifyLastAt = now
-                                pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
+                                pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by scammerhook.lmao", 3) end)
                             end
                         elseif not isKill and resolvedCaches.Config.ESP.HitNotifyEnabled then
                             local now = tick()
@@ -2499,9 +2628,9 @@ local function updateESPFor(plr, skelDue, myPos)
     local cy = top.Y
 
     set.box.Color = resolvedCaches.Config.ESP.BoxColor
-    set.name.Color = resolvedCaches.Config.ESP.NameColor
-    set.hp.Color = resolvedCaches.Config.ESP.HealthColor
-    set.dist.Color = resolvedCaches.Config.ESP.NameColor
+    set.name.TextColor3 = resolvedCaches.Config.ESP.NameColor
+    set.hp.TextColor3 = resolvedCaches.Config.ESP.HealthColor
+    set.dist.TextColor3 = resolvedCaches.Config.ESP.NameColor
 
     if resolvedCaches.Config.ESP.BoxStyle == "3D" then
         set.box.Visible = false
@@ -2675,19 +2804,25 @@ local function updateESPFor(plr, skelDue, myPos)
 
     if resolvedCaches.Config.ESP.HealthBar then
         local hpPct  = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-        local barW   = math.max(math.floor(width * 0.12), 3)
+        -- Thin, rounded bar instead of the old chunky Drawing square.
+        local barW   = math.clamp(math.floor(width * 0.05), 2, 4)
         local barX   = cx - width / 2 - barW - 2
         local barH   = height * hpPct
         local barY   = cy + (height - barH)
-        local r      = math.floor(255 * math.min(1, 2 - hpPct * 2))
-        local g      = math.floor(255 * math.min(1, hpPct * 2))
-        set.hpBarBg.Size     = Vector2.new(barW, height)
-        set.hpBarBg.Position = Vector2.new(barX, cy)
+        -- Hue slides red -> yellow -> green with remaining health, and the
+        -- UIGradient gives the fill a light-to-deep vertical gradient.
+        local hue    = 0.33 * hpPct
+        local topCol = Color3.fromHSV(hue, 0.72, 1)
+        local botCol = Color3.fromHSV(hue, 1, 0.62)
+        set.hpBarBg.Size     = UDim2.fromOffset(barW, height)
+        set.hpBarBg.Position = UDim2.fromOffset(barX, cy)
         set.hpBarBg.Visible  = true
-        set.hpBar.Size       = Vector2.new(barW, math.max(barH, 1))
-        set.hpBar.Position   = Vector2.new(barX, barY)
-        set.hpBar.Color      = Color3.fromRGB(r, g, 0)
+        set.hpBar.Size       = UDim2.fromOffset(barW, math.max(barH, 1))
+        set.hpBar.Position   = UDim2.fromOffset(barX, barY)
         set.hpBar.Visible    = true
+        if set.hpGradient then
+            set.hpGradient.Color = ColorSequence.new(topCol, botCol)
+        end
     else
         set.hpBarBg.Visible = false
         set.hpBar.Visible   = false
@@ -2707,9 +2842,9 @@ local function updateESPFor(plr, skelDue, myPos)
             color = getRoleColor(role)
         end
         set.name.Text = label
-        set.name.Color = color
-        set.name.Size = nameSize
-        set.name.Position = Vector2.new(cx, cy - (nameSize + gap))
+        set.name.TextColor3 = color
+        set.name.TextSize = nameSize
+        set.name.Position = UDim2.fromOffset(cx, cy - gap)
         set.name.Visible = true
     else
         set.name.Visible = false
@@ -2717,8 +2852,8 @@ local function updateESPFor(plr, skelDue, myPos)
 
     if resolvedCaches.Config.ESP.Health then
         set.hp.Text = math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
-        set.hp.Size = hpSize
-        set.hp.Position = Vector2.new(cx, cy + height + gap)
+        set.hp.TextSize = hpSize
+        set.hp.Position = UDim2.fromOffset(cx, cy + height + gap)
         set.hp.Visible = true
     else
         set.hp.Visible = false
@@ -2726,8 +2861,8 @@ local function updateESPFor(plr, skelDue, myPos)
 
     if resolvedCaches.Config.ESP.Distance then
         set.dist.Text = math.floor(dist) .. "m"
-        set.dist.Size = hpSize
-        set.dist.Position = Vector2.new(cx, cy + height + gap + hpSize + gap)
+        set.dist.TextSize = hpSize
+        set.dist.Position = UDim2.fromOffset(cx, cy + height + gap + hpSize + gap)
         set.dist.Visible = true
     else
         set.dist.Visible = false
@@ -3120,7 +3255,7 @@ local function hookChamsCharacterReset(plr)
                         local now = tick()
                         if now - resolvedCaches._killNotifyLastAt >= 0.5 then
                             resolvedCaches._killNotifyLastAt = now
-                            pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by tnd.lol", 3) end)
+                            pcall(function() resolvedCaches.Library:Notify(plr.Name .. " got tapped by scammerhook.lmao", 3) end)
                         end
                     end
                 end)
@@ -4184,7 +4319,7 @@ applyCustomSky = function()
     resolvedCaches._inApplySky = true
     local ok, err = pcall(rawApplyCustomSky)
     resolvedCaches._inApplySky = false
-    if not ok then warn("[TND] applyCustomSky: " .. tostring(err)) end
+    if not ok then warn("[scammerhook] applyCustomSky: " .. tostring(err)) end
 end
 
 local function updateWorld()
@@ -5116,86 +5251,16 @@ end)
 -- ============================================================
 -- Model Changer (local / cosmetic)
 -- ============================================================
-resolvedCaches.modelChanger = { char = nil, model = nil, preset = nil, customId = nil, saved = {}, procedural = true, yOffset = 0 }
+resolvedCaches.modelChanger = { char = nil, model = nil, preset = nil, customId = nil, saved = {}, procedural = false, yOffset = 0 }
 
 resolvedCaches.MODEL_PRESETS = {
-    ["Tung Tung Tung Sahur"] = "procedural:sahur",
-    ["Noob"]                 = "procedural:noob",
+    -- Real Creator Store model asset IDs (AssetType 10). Nothing here is
+    -- constructed in Lua; every preset goes through InsertService:LoadAsset.
+    ["Tung Tung Tung Sahur"]    = "109369994600403",
+    ["Tung Tung Sahur Classic"] = "109368325287962",
+    ["Noob"]                    = "9928242954",
+    ["Retro Noob NPC"]          = "17077329397",
 }
-
-local function newModelPart(parent, name, size, color, material, shape, position, rotation)
-    local part = Instance.new("Part")
-    part.Name = name
-    part.Size = size
-    part.Color = color
-    part.Material = material or Enum.Material.SmoothPlastic
-    part.Anchored = true
-    part.CanCollide = false
-    part.CanQuery = false
-    part.CanTouch = false
-    part.Massless = true
-    part.TopSurface = Enum.SurfaceType.Smooth
-    part.BottomSurface = Enum.SurfaceType.Smooth
-    if shape then pcall(function() part.Shape = shape end) end
-    part.CFrame = CFrame.new(position or Vector3.zero) * (rotation or CFrame.identity)
-    part.Parent = parent
-    return part
-end
-
-local function buildProceduralModel(kind)
-    local model = Instance.new("Model")
-    model.Name = "scammerhook_Model"
-
-    local root = newModelPart(model, "Root", Vector3.new(1, 1, 1), Color3.new(0, 0, 0), Enum.Material.SmoothPlastic, nil, Vector3.zero)
-    root.Transparency = 1
-    model.PrimaryPart = root
-
-    if kind == "sahur" then
-        local wood = Color3.fromRGB(126, 84, 48)
-        local dark = Color3.fromRGB(52, 34, 20)
-        local woodMat = Enum.Material.Wood
-
-        -- Cylinder axis is local X, so the first size component is the length;
-        -- rotating 90 degrees on Z makes the limbs vertical.
-        for _, side in ipairs({ -1, 1 }) do
-            newModelPart(model, "Leg", Vector3.new(2, 0.7, 0.7), wood, woodMat, Enum.PartType.Cylinder,
-                Vector3.new(side * 0.7, 1, 0), CFrame.Angles(0, 0, math.rad(90)))
-            newModelPart(model, "Arm", Vector3.new(2.4, 0.55, 0.55), wood, woodMat, Enum.PartType.Cylinder,
-                Vector3.new(side * 1.65, 3.6, 0), CFrame.Angles(0, 0, math.rad(90)))
-        end
-
-        newModelPart(model, "Body", Vector3.new(2.6, 2.9, 1.6), wood, woodMat)
-            .CFrame = CFrame.new(0, 3.55, 0)
-        newModelPart(model, "Head", Vector3.new(2.2, 2.2, 2.2), wood, woodMat, Enum.PartType.Ball)
-            .CFrame = CFrame.new(0, 6.1, 0)
-        newModelPart(model, "EyeL", Vector3.new(0.32, 0.32, 0.32), dark, Enum.Material.SmoothPlastic, Enum.PartType.Ball)
-            .CFrame = CFrame.new(-0.45, 6.35, -1.02)
-        newModelPart(model, "EyeR", Vector3.new(0.32, 0.32, 0.32), dark, Enum.Material.SmoothPlastic, Enum.PartType.Ball)
-            .CFrame = CFrame.new(0.45, 6.35, -1.02)
-        newModelPart(model, "Mouth", Vector3.new(0.8, 0.22, 0.2), dark)
-            .CFrame = CFrame.new(0, 5.7, -1.02)
-        -- The bat.
-        newModelPart(model, "Bat", Vector3.new(4.2, 0.5, 0.5), Color3.fromRGB(90, 56, 30), woodMat, Enum.PartType.Cylinder,
-            Vector3.new(2.45, 4.2, -0.2), CFrame.Angles(math.rad(12), 0, math.rad(70)))
-    else
-        -- Classic noob colour scheme.
-        local yellow = Color3.fromRGB(245, 205, 48)
-        local blue = Color3.fromRGB(0, 110, 190)
-        local green = Color3.fromRGB(60, 170, 60)
-        newModelPart(model, "Head", Vector3.new(2, 2, 2), yellow, Enum.Material.SmoothPlastic, Enum.PartType.Ball)
-            .CFrame = CFrame.new(0, 5.2, 0)
-        newModelPart(model, "Torso", Vector3.new(2, 2, 1), blue)
-            .CFrame = CFrame.new(0, 3.2, 0)
-        for _, side in ipairs({ -1, 1 }) do
-            newModelPart(model, "Arm", Vector3.new(1, 2, 1), yellow)
-                .CFrame = CFrame.new(side * 1.5, 3.2, 0)
-            newModelPart(model, "Leg", Vector3.new(1, 2, 1), green)
-                .CFrame = CFrame.new(side * 0.5, 1, 0)
-        end
-    end
-
-    return model
-end
 
 local function clearModelChanger()
     local state = resolvedCaches.modelChanger
@@ -5258,28 +5323,25 @@ local function rebuildModelChanger(char)
     clearModelChanger()
     if not char then return end
 
-    local model = nil
-    local procedural = false
+    local id = nil
     if V.ModelPreset == "Custom" then
-        local id = tonumber(V.ModelCustomId)
-        if id then model = loadAssetModel(id) end
-        procedural = false
+        id = tonumber(V.ModelCustomId)
     else
-        local kind = resolvedCaches.MODEL_PRESETS[V.ModelPreset]
-        if kind then
-            model = buildProceduralModel(string.gsub(kind, "^procedural:", ""))
-            procedural = true
-        end
+        id = tonumber(resolvedCaches.MODEL_PRESETS[V.ModelPreset])
     end
+
+    local model = id and loadAssetModel(id) or nil
     if not model then
         -- Remember the failure so updateModelChanger does not spam
-        -- InsertService:LoadAsset every frame for a bad Custom id.
+        -- InsertService:LoadAsset every frame for a bad id.
         state.failedKey = V.ModelPreset .. "|" .. tostring(V.ModelCustomId) .. "|" .. tostring(char)
         state.failedAt = tick()
         return
     end
     state.failedKey = nil
 
+    -- It is a real asset model: strip anything that could run or animate, and
+    -- freeze every part so the local copy just follows the player's rig.
     for _, inst in ipairs(model:GetDescendants()) do
         if inst:IsA("Script") or inst:IsA("LocalScript") or inst:IsA("Humanoid") or inst:IsA("Animator") then
             inst:Destroy()
@@ -5301,15 +5363,18 @@ local function rebuildModelChanger(char)
     end
 
     local yOffset = 0
-    if procedural then
-        state.yOffset = 0
-    else
-        local ok, _, size = pcall(function() return model:GetBoundingBox() end)
-        if ok and size then yOffset = size.Y * 0.5 end
-        state.yOffset = yOffset
+    if model:IsA("Model") then
+        -- Lift by the gap between the model's pivot and the bottom of its
+        -- bounding box, so the asset's feet land on the player's feet whether
+        -- the model was authored centered or standing on its origin.
+        local ok, bboxCF, size = pcall(function() return model:GetBoundingBox() end)
+        if ok and bboxCF and size then
+            local pivotY = model:GetPivot().Position.Y
+            yOffset = pivotY - (bboxCF.Position.Y - size.Y * 0.5)
+        end
     end
-    state.procedural = procedural or state.yOffset == 0
-    if state.procedural then state.yOffset = 0 end
+    state.yOffset = yOffset
+    state.procedural = false
 
     model.Parent = resolvedCaches.ensureChamsFolder()
     state.model = model
@@ -5363,12 +5428,8 @@ local function updateModelChanger()
     if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
     look = look.Unit
 
-    if state.procedural then
-        pcall(function() model:PivotTo(CFrame.lookAt(feet, feet + look)) end)
-    else
-        local target = feet + Vector3.new(0, state.yOffset, 0)
-        pcall(function() model:PivotTo(CFrame.lookAt(target, target + look)) end)
-    end
+    local target = feet + Vector3.new(0, state.yOffset or 0, 0)
+    pcall(function() model:PivotTo(CFrame.lookAt(target, target + look)) end)
 end
 resolvedCaches.updateModelChanger = updateModelChanger
 resolvedCaches.clearModelChanger = clearModelChanger
@@ -5485,11 +5546,13 @@ local function buildOrbitText()
         t = { "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." },
         n = { "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#" },
         d = { "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####." },
+        a = { ".###.", "#...#", "#...#", ".####", "#...#", "#...#", ".####" },
+        m = { "#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#", "#...#" },
         ["."] = { ".....", ".....", ".....", ".....", ".....", ".##..", ".##.." },
         l = { "#....", "#....", "#....", "#....", "#....", "#....", "#####" },
         o = { ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###." },
     }
-    local text = "tnd.lol"
+    local text = "lmao"
     local px, spacing = 0.12, 0.135
     local totalCols = #text * 5 + (#text - 1)
     local count = math.floor(math.clamp(resolvedCaches.Config.Visuals.OrbitTextCount or 1, 1, 8))
@@ -5728,7 +5791,7 @@ attachAura = function()
     resolvedCaches._inAttachAura = true
     local ok, err = pcall(rawAttachAura)
     resolvedCaches._inAttachAura = false
-    if not ok then warn("[TND] attachAura: " .. tostring(err)) end
+    if not ok then warn("[scammerhook] attachAura: " .. tostring(err)) end
 end
 
 local function updateAuraFollow()
@@ -6019,7 +6082,10 @@ end
 local function updateFovCircle()
     local center = resolvedCaches.getMousePos()
 
-    if not (resolvedCaches.fovCircle and resolvedCaches.Config.Aimbot.ShowFOVCircle and resolvedCaches.aimHeld) then
+    local show = resolvedCaches.fovCircle
+        and resolvedCaches.Config.Aimbot.ShowFOVCircle
+        and (resolvedCaches.Config.Aimbot.Enabled or resolvedCaches.aimHeld)
+    if not show then
         if resolvedCaches.fovCircle then resolvedCaches.fovCircle.Visible = false end
         resolvedCaches.updateFovFill(resolvedCaches.fovFillRings, resolvedCaches.Config.Aimbot, center, 0)
         return
@@ -6036,7 +6102,10 @@ end
 local function updateSilentFovCircle()
     local center = resolvedCaches.getMousePos()
 
-    if not (resolvedCaches.silentFovCircle and resolvedCaches.Config.SilentAim.ShowFOVCircle and resolvedCaches.fireHeld) then
+    local show = resolvedCaches.silentFovCircle
+        and resolvedCaches.Config.SilentAim.ShowFOVCircle
+        and (resolvedCaches.fireHeld or resolvedCaches.Config.SilentAim.Enabled or resolvedCaches.Config.SilentAim.AlwaysOn)
+    if not show then
         if resolvedCaches.silentFovCircle then resolvedCaches.silentFovCircle.Visible = false end
         resolvedCaches.updateFovFill(resolvedCaches.silentFovFillRings, resolvedCaches.Config.SilentAim, center, 0)
         return
@@ -6150,7 +6219,7 @@ local function setupCrosshair()
         resolvedCaches.crosshairLines[key] = l
     end
     resolvedCaches.crosshairLabel = Drawing.new("Text")
-    resolvedCaches.crosshairLabel.Text = "tnd.lol"
+    resolvedCaches.crosshairLabel.Text = "scammerhook.lmao"
     resolvedCaches.crosshairLabel.Size = 14
     resolvedCaches.crosshairLabel.Center = true
     resolvedCaches.crosshairLabel.Outline = true
@@ -7505,11 +7574,11 @@ local function applyGameProfile(profile)
     if resolvedCaches.isJailbird() then
         resolvedCaches.rayCastOriginTol = math.max(resolvedCaches.rayCastOriginTol, 5000)
     end
-    print("[tnd.lol] Game detected: " .. tostring(profile.name)
+    print("[scammerhook] Game detected: " .. tostring(profile.name)
         .. " | PlaceId: " .. tostring(game.PlaceId)
         .. " | GameId: " .. tostring(game.GameId)
         .. " | source: " .. tostring(resolvedCaches.detectedGameSource))
-    pcall(function() resolvedCaches.Library:Notify("tnd | Detected: " .. profile.name, 5) end)
+    pcall(function() resolvedCaches.Library:Notify("scammerhook | Detected: " .. profile.name, 5) end)
     pcall(function()
         local label = resolvedCaches.detectedGameLabel
         if label then label:SetText("Game: " .. profile.name) end
@@ -8351,7 +8420,7 @@ resolvedCaches.ModelChangerBox:AddToggle("VisualsModelEnabled", {
     end,
 })
 resolvedCaches.ModelChangerBox:AddDropdown("VisualsModelPreset", {
-    Values = { "None", "Tung Tung Tung Sahur", "Noob", "Custom" }, Default = 1,
+    Values = { "None", "Tung Tung Tung Sahur", "Tung Tung Sahur Classic", "Noob", "Retro Noob NPC", "Custom" }, Default = 1,
     Text = "Model Preset",
     Callback = function(v)
         resolvedCaches.Config.Visuals.ModelPreset = v
@@ -9264,6 +9333,16 @@ resolvedCaches.LabelRefs.MenuToggleKey:AddKeyPicker("MenuToggleKey", {
     Callback = function(v)
         resolvedCaches.Config.Settings.MenuToggleKey = v
         resolvedCaches.Library.ToggleKeybind = Options.MenuToggleKey
+        -- The adapter's metatable only rewrites Kiwisense's MenuKeybind on the
+        -- first assignment, so push later key-picker changes explicitly.
+        if resolvedCaches.usingKiwisense and resolvedCaches.Kiwisense then
+            local k = tostring(v)
+            if k == "MB1" then k = "Enum.UserInputType.MouseButton1"
+            elseif k == "MB2" then k = "Enum.UserInputType.MouseButton2"
+            elseif k == "None" or k == "" then k = "Enum.KeyCode.Z"
+            else k = "Enum.KeyCode." .. k end
+            resolvedCaches.Kiwisense.MenuKeybind = k
+        end
     end,
 })
 resolvedCaches.Library.ToggleKeybind = Options.MenuToggleKey
@@ -9665,18 +9744,16 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
     safeStep("updateCameraStretch", updateCameraStretch)
     safeStep("updateModelChanger", resolvedCaches.updateModelChanger)
 
-    -- Menu open = low-power mode. Visual scans and instance writes can still
-    -- be running behind the UI; in heavier games that starved Linoria's layout
-    -- and made the menu feel laggy. Combat/movement hooks above stay live.
-    local menuOpen = resolvedCaches.menuIsOpen()
-    local visualEvery = menuOpen and 8 or 2
-    local heavyEvery = menuOpen and 16 or 4
+    -- Visuals keep running at full rate even while the menu is open. The old
+    -- "menu open = low-power mode" skipped ESP/trails/aura/world entirely,
+    -- which looked like the ESP froze and the aura stopped following whenever
+    -- the UI was up. Keeping the work here is what the user asked for.
+    local visualEvery = 2
+    local heavyEvery = 4
 
     if resolvedCaches._renderFrame % visualEvery == 0 then
-        if not menuOpen then
-            safeStep("updateESP", updateESP)
-            safeStep("updateTrails", updateTrails)
-        end
+        safeStep("updateESP", updateESP)
+        safeStep("updateTrails", updateTrails)
         safeStep("updateHitConfirm", updateHitConfirm)
         safeStep("updateHitNumbers", updateHitNumbers)
         safeStep("updateFovCircle", updateFovCircle)
@@ -9689,17 +9766,14 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
 
     if resolvedCaches._renderFrame % heavyEvery == 0 then
         safeStep("updateChams", updateChams)
-        if not menuOpen then
-            safeStep("updateAuraFollow", updateAuraFollow)
-            safeStep("updateWorld", updateWorld)
-            safeStep("updateEmote", updateEmote)
-            safeStep("updateTeleportSnapshot", updateTeleportSnapshot)
-            safeStep("checkAutoLoadGameChange", resolvedCaches.checkAutoLoadGameChange)
-        end
+        safeStep("updateAuraFollow", updateAuraFollow)
+        safeStep("updateWorld", updateWorld)
+        safeStep("updateEmote", updateEmote)
+        safeStep("updateTeleportSnapshot", updateTeleportSnapshot)
+        safeStep("checkAutoLoadGameChange", resolvedCaches.checkAutoLoadGameChange)
     end
 
-    -- Keep hiding the panel when Target Info is off, but do it less often
-    -- while the menu is open so the card does not compete with the UI.
+    -- Keep hiding the panel when Target Info is off.
     if resolvedCaches._renderFrame % visualEvery == 0 then
         safeStep("updateTargetInfoPanel", updateTargetInfoPanel)
     end

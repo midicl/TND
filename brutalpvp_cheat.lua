@@ -4231,14 +4231,44 @@ local function updateForceThirdPerson()
     applyThirdPersonVisibility(char, state, cfg.HideViewmodel ~= false)
 end
 
+-- Camera stretch / aspect ratio.
+-- The old version did `Camera.CFrame = Camera.CFrame * scale` every frame. That
+-- scales whatever the camera currently holds, including last frame's already
+-- scaled value, so the scale compounds and the view skews/tumbles (what the
+-- user saw as "aspect ratio broken"). Instead we capture the controller's clean
+-- CFrame, stretch it for this frame only, then put the clean CFrame back before
+-- the camera controller runs again next frame.
+local camStretchBase = nil
+local camStretchApplied = false
+
+local function restoreCameraStretch()
+    if not camStretchApplied then return end
+    camStretchApplied = false
+    local base = camStretchBase
+    camStretchBase = nil
+    if base then
+        pcall(function() resolvedCaches.Camera.CFrame = base end)
+    end
+end
+resolvedCaches.restoreCameraStretch= restoreCameraStretch
+
 local function updateCameraStretch()
-    if not resolvedCaches.Config.CameraStretch.Enabled then return end
-    resolvedCaches.Camera.CFrame = resolvedCaches.Camera.CFrame * CFrame.new(
-        0, 0, 0,
-        resolvedCaches.Config.CameraStretch.X, 0, 0,
-        0, resolvedCaches.Config.CameraStretch.Y, 0,
-        0, 0, 1
-    )
+    local cfg = resolvedCaches.Config.CameraStretch
+    if not cfg.Enabled then return end
+    local cam = resolvedCaches.Camera
+    if not cam then return end
+
+    local sx = math.clamp(tonumber(cfg.X) or 1, 0.1, 2)
+    local sy = math.clamp(tonumber(cfg.Y) or 1, 0.1, 2)
+
+    local ok, base = pcall(function() return cam.CFrame end)
+    if not ok or not base then return end
+    camStretchBase = base
+
+    local ok2 = pcall(function()
+        cam.CFrame = base * CFrame.new(0, 0, 0, sx, 0, 0, 0, sy, 0, 0, 0, 1)
+    end)
+    camStretchApplied = ok2
 end
 
 resolvedCaches.SKY_PRESETS= {
@@ -9741,7 +9771,8 @@ resolvedCaches.mainRenderConn= resolvedCaches.RunService.RenderStepped:Connect(f
     safeStep("updateNoclip", updateNoclip)
     safeStep("updateMoveSploit", updateMoveSploit)
     safeStep("updateFakeLag", updateFakeLag)
-    safeStep("updateCameraStretch", updateCameraStretch)
+    -- Camera stretch is bound separately at camera priorities (see below) so
+    -- it is applied after the camera and undone before it reads the CFrame.
     safeStep("updateModelChanger", resolvedCaches.updateModelChanger)
 
     -- Visuals keep running at full rate even while the menu is open. The old
@@ -9796,6 +9827,21 @@ resolvedCaches.RunService:BindToRenderStep(
     resolvedCaches.FLICK_STEP_NAME,
     Enum.RenderPriority.Camera.Value + 1,
     function() safeStep("updateFlickBot", resolvedCaches.updateFlickBot) end
+)
+-- Aspect ratio / camera stretch. Restore runs just before the camera script so
+-- it always reads its own clean CFrame; apply runs just after the camera (and
+-- after the flick bot) so the scaled CFrame is what actually renders.
+resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME = "BrutalPvP_CameraStretchRestore"
+resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME = "BrutalPvP_CameraStretchApply"
+resolvedCaches.RunService:BindToRenderStep(
+    resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME,
+    Enum.RenderPriority.Camera.Value - 1,
+    function() safeStep("restoreCameraStretch", resolvedCaches.restoreCameraStretch) end
+)
+resolvedCaches.RunService:BindToRenderStep(
+    resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME,
+    Enum.RenderPriority.Camera.Value + 2,
+    function() safeStep("updateCameraStretch", updateCameraStretch) end
 )
 resolvedCaches.loadLog("render loop + anti-aim + flick bot bound")
 
@@ -9933,7 +9979,15 @@ local function Unload()
         if resolvedCaches.FLICK_STEP_NAME then
             resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.FLICK_STEP_NAME)
         end
+        if resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME then
+            resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.CAMSTRETCH_RESTORE_STEP_NAME)
+        end
+        if resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME then
+            resolvedCaches.RunService:UnbindFromRenderStep(resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME)
+        end
     end)
+    pcall(function() if resolvedCaches.restoreCameraStretch then resolvedCaches.restoreCameraStretch() end end)
+    pcall(function() if resolvedCaches.espScreenGui then resolvedCaches.espScreenGui:Destroy() end end)
     pcall(function() if resolvedCaches._windowDragHandle then resolvedCaches._windowDragHandle:Destroy() end end)
     pcall(function() if resolvedCaches._windowDragMoveConn then resolvedCaches._windowDragMoveConn:Disconnect() end end)
     pcall(function() if resolvedCaches._windowDragEndConn then resolvedCaches._windowDragEndConn:Disconnect() end end)

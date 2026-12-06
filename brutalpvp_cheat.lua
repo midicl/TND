@@ -102,6 +102,29 @@ resolvedCaches.loadLibrarySource = function()
     src = replaceOnce(src, "    local Toggled = false;",
         "    local Toggled = false;\n    Library.IsOpen = function() return Toggled end;")
 
+    -- Some games protect CoreGui, so the unguarded `ScreenGui.Parent = CoreGui`
+    -- throws and the fallback menu never injects. Prefer the executor's hidden
+    -- UI, then CoreGui, then PlayerGui.
+    src = replaceOnce(src, "ScreenGui.Parent = CoreGui;", [[do
+        local __tnd_parent = nil
+        pcall(function()
+            if type(gethui) == "function" then __tnd_parent = gethui() end
+        end)
+        if not __tnd_parent then
+            local okCg, cg = pcall(function() return CoreGui end)
+            if okCg then __tnd_parent = cg end
+        end
+        local __tnd_ok = false
+        if __tnd_parent then
+            __tnd_ok = pcall(function() ScreenGui.Parent = __tnd_parent end)
+        end
+        if not __tnd_ok then
+            pcall(function()
+                ScreenGui.Parent = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            end)
+        end
+    end;]])
+
     if not resolvedCaches.isMobile then return src end
 
     src = string.gsub(src, "Input%.UserInputType == Enum%.UserInputType%.MouseButton1", "isClickInput(Input)")
@@ -1024,6 +1047,56 @@ local function fetchKiwisense()
     local keyCond = 'tostring%(Input%.KeyCode%)%s*==%s*Keybind%.Key%s*or%s*tostring%(Input%.UserInputType%)%s*==%s*Keybind%.Key%s*and%s*not%s*Keybind%.Value%s*==%s*"None"'
     source = string.gsub(source, keyCond,
         '(Keybind.Value ~= "None") and (tostring(Input.KeyCode) == Keybind.Key or tostring(Input.UserInputType) == Keybind.Key)')
+
+    -- Some games mark the menu key as "game processed" (chat/camera/ability
+    -- bindings claim it first), so Kiwisense's early return meant the menu
+    -- could never open. Drop that guard for the menu handler only; the toggle
+    -- still compares against Library.MenuKeybind, so other keys are untouched.
+    local menuGuard = 'function%(Input, GameProcessedEvent%)\n%s*if GameProcessedEvent then%s*\n%s*return%s*\n%s*end%s*\n%s*if tostring%(Input%.KeyCode%) == Library%.MenuKeybind'
+    source = string.gsub(source, menuGuard,
+        'function(Input, GameProcessedEvent)\n                local __tndFocusOk, __tndFocus = pcall(function() return UserInputService:GetFocusedTextBox() end)\n                if __tndFocusOk and __tndFocus then return end\n                if tostring(Input.KeyCode) == Library.MenuKeybind', 1)
+
+    -- Some games protect CoreGui and some executors do not expose gethui().
+    -- Kiwisense calls gethui() at module scope before its own CoreGui fallback
+    -- exists, so either case made the whole chunk error and the menu never
+    -- inject. Shadow gethui inside this chunk with a cached, always-writable
+    -- parent (executor hidden UI, else CoreGui if writable, else PlayerGui).
+    source = [[
+local __tnd_orig_gethui = gethui
+local gethui = (function()
+    local cached
+    return function()
+        if cached then return cached end
+        if type(__tnd_orig_gethui) == "function" then
+            local ok, hui = pcall(__tnd_orig_gethui)
+            if ok and hui then cached = hui return cached end
+        end
+        local okCg, cg = pcall(function()
+            if type(cloneref) == "function" then
+                return cloneref(game:GetService("CoreGui"))
+            end
+            return game:GetService("CoreGui")
+        end)
+        if okCg and cg then
+            local okChild = pcall(function()
+                local probe = Instance.new("Folder")
+                probe.Parent = cg
+                probe:Destroy()
+            end)
+            if okChild then cached = cg return cached end
+        end
+        local plr = game:GetService("Players").LocalPlayer
+        local pg = plr and plr:FindFirstChildOfClass("PlayerGui")
+        cached = pg or cg
+        return cached
+    end
+end)()
+]] .. source
+
+    -- The menu holder was hard-wired to CoreGui. Route it through the safe
+    -- gethui() above so protected games still get a visible menu.
+    source = string.gsub(source, 'Parent%s*=%s*game:GetService%("CoreGui"%),', 'Parent = gethui(),', 1)
+
     local chunk = loadstring(source)
     if not chunk then return nil end
     local ok, library = pcall(chunk)
@@ -1032,7 +1105,21 @@ local function fetchKiwisense()
 end
 
 local kiwisenseLibrary = nil
-pcall(function() kiwisenseLibrary = fetchKiwisense() end)
+local kiwisenseError = nil
+do
+    local ok, result = pcall(fetchKiwisense)
+    if ok then
+        kiwisenseLibrary = result
+    else
+        kiwisenseError = tostring(result)
+    end
+end
+if not kiwisenseLibrary then
+    pcall(function()
+        resolvedCaches.loadLog("Kiwisense load failed"
+            .. (kiwisenseError and (": " .. kiwisenseError) or " (returned nil)"))
+    end)
+end
 
 if kiwisenseLibrary then
     resolvedCaches.usingKiwisense = true
@@ -2078,6 +2165,47 @@ function resolvedCaches.menuIsOpen()
 
     resolvedCaches._menuState = isOpen
     return isOpen
+end
+
+-- Keep the OS cursor visible and unlocked while the menu is open. Locked-
+-- crosshair FPS games re-assert MouseBehavior = LockCenter every frame, so the
+-- menu opens but cannot be clicked. Re-assert an unlocked cursor at the end of
+-- the frame and restore the game's own state once the menu closes.
+resolvedCaches._cursorSaved = nil
+resolvedCaches._cursorWasOpen = false
+function resolvedCaches.updateMenuCursor()
+    if resolvedCaches.isMobile then return end
+    local uis = resolvedCaches.UserInputService
+    if not uis then return end
+
+    if resolvedCaches.menuIsOpen() then
+        if not resolvedCaches._cursorSaved then
+            local okB, b = pcall(function() return uis.MouseBehavior end)
+            local okI, i = pcall(function() return uis.MouseIconEnabled end)
+            resolvedCaches._cursorSaved = {
+                behavior = okB and b or nil,
+                icon = okI and i or nil,
+            }
+        end
+        pcall(function() uis.MouseBehavior = Enum.MouseBehavior.Default end)
+        pcall(function() uis.MouseIconEnabled = true end)
+        resolvedCaches._cursorWasOpen = true
+        return
+    end
+
+    if resolvedCaches._cursorWasOpen then
+        resolvedCaches._cursorWasOpen = false
+        local saved = resolvedCaches._cursorSaved
+        resolvedCaches._cursorSaved = nil
+        if saved then
+            if saved.behavior ~= nil then
+                pcall(function() uis.MouseBehavior = saved.behavior end)
+            end
+            if saved.icon ~= nil then
+                pcall(function() uis.MouseIconEnabled = saved.icon end)
+            end
+        end
+    end
 end
 
 resolvedCaches.mouseLockedToCenter = function()
@@ -10535,6 +10663,14 @@ resolvedCaches.RunService:BindToRenderStep(
     resolvedCaches.CAMSTRETCH_APPLY_STEP_NAME,
     Enum.RenderPriority.Camera.Value + 2,
     function() safeStep("updateCameraStretch", updateCameraStretch) end
+)
+-- Runs after Last so it overrides shift-lock / FPS camera scripts, which force
+-- LockCenter every frame. Keeps the menu clickable in locked-crosshair games.
+resolvedCaches.CURSOR_STEP_NAME = "BrutalPvP_MenuCursor"
+resolvedCaches.RunService:BindToRenderStep(
+    resolvedCaches.CURSOR_STEP_NAME,
+    Enum.RenderPriority.Last.Value + 5,
+    function() safeStep("updateMenuCursor", resolvedCaches.updateMenuCursor) end
 )
 resolvedCaches.loadLog("render loop + anti-aim + flick bot bound")
 

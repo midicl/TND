@@ -1,4 +1,24 @@
+-- Some executors sandbox getgenv/loadstring. If either is missing the script
+-- used to die on line one ("nothing happens" on inject). Provide harmless
+-- fallbacks so startup can continue.
+if type(getgenv) ~= "function" then
+    pcall(function() getgenv = function() return _G end end)
+end
+if type(loadstring) ~= "function" and type(load) == "function" then
+    pcall(function() loadstring = load end)
+end
+
 local resolvedCaches = { texture = {}, aura = {}, hitfx = {}, killaura = {} }
+
+-- Safe environment accessor. If the executor exposes a broken/absent getgenv,
+-- fall back to _G so startup never dies on the very first line.
+resolvedCaches.getenv = function()
+    if type(getgenv) == "function" then
+        local ok, env = pcall(getgenv)
+        if ok and type(env) == "table" then return env end
+    end
+    return _G
+end
 
 -- Verbose startup console. Every stage prints as it completes so a failed
 -- load is obvious instead of showing one generic marker.
@@ -7,10 +27,145 @@ function resolvedCaches.loadLog(message)
     resolvedCaches.loadStep = resolvedCaches.loadStep + 1
 end
 
+-- Executors and games expose very different HTTP helpers, and some games block
+-- game:HttpGet outright. When that happened the library fetch returned nil and
+-- the script died before building the menu ("nothing happens"). Probe every
+-- common entry point, cache the first that works, and return a string or nil.
+resolvedCaches.httpGet = (function()
+    local cached
+    local function bodyOf(resp)
+        if type(resp) == "string" then return resp end
+        if type(resp) == "table" then
+            return resp.Body or resp.body or resp.data
+        end
+        return nil
+    end
+    local function viaGame(method)
+        return function(url)
+            local fn = game[method]
+            if type(fn) ~= "function" then return nil end
+            -- Different executors implement this as a method (self=game) or a
+            -- plain function (url only). Try both before giving up.
+            local ok, res = pcall(fn, game, url)
+            if ok then
+                local body = bodyOf(res)
+                if body then return body end
+            end
+            local ok2, res2 = pcall(fn, url)
+            if ok2 then return bodyOf(res2) end
+            return nil
+        end
+    end
+    local candidates = {
+        viaGame("HttpGet"),
+        viaGame("HttpGetAsync"),
+        function(url)
+            if type(request) ~= "function" then return nil end
+            local ok, res = pcall(request, { Url = url, Method = "GET" })
+            if ok then return bodyOf(res) end
+            return nil
+        end,
+        function(url)
+            if type(http_request) ~= "function" then return nil end
+            local ok, res = pcall(http_request, { Url = url, Method = "GET" })
+            if ok then return bodyOf(res) end
+            return nil
+        end,
+        function(url)
+            local req = (syn and syn.request) or (fluxus and fluxus.request)
+                or (http and http.request) or (krnl and krnl.request)
+            if type(req) ~= "function" then return nil end
+            local ok, res = pcall(req, { Url = url, Method = "GET" })
+            if ok then return bodyOf(res) end
+            return nil
+        end,
+        function(url)
+            if http and type(http.get) == "function" then
+                local ok, res = pcall(http.get, url)
+                if ok then return bodyOf(res) end
+            end
+            return nil
+        end,
+    }
+    return function(url)
+        if cached then
+            local ok, res = pcall(cached, url)
+            if ok and type(res) == "string" and #res > 0 then return res end
+        end
+        for _, fn in ipairs(candidates) do
+            local ok, res = pcall(fn, url)
+            if ok and type(res) == "string" and #res > 0 then
+                cached = fn
+                return res
+            end
+        end
+        return nil
+    end
+end)()
+
+-- Cache fetched library sources in the executor workspace. If a game blocks
+-- HTTP, a source that loaded successfully before can still be reused instead
+-- of losing the menu. Re-fetched sources overwrite the cache.
+resolvedCaches.fetchSource = function(cacheName, url)
+    local cachePath = "scammerhook_" .. tostring(cacheName) .. ".lua"
+    local function compiles(s)
+        if type(loadstring) ~= "function" then return true end
+        local ok, chunk = pcall(loadstring, s)
+        return ok and chunk ~= nil
+    end
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local ok, cached = pcall(function()
+            if isfile(cachePath) then return readfile(cachePath) end
+        end)
+        if ok and type(cached) == "string" and #cached > 100 and compiles(cached) then
+            return cached
+        elseif ok and type(cached) == "string" and #cached > 100 then
+            -- Corrupt or decoy cache (HTML error page): drop it and re-fetch.
+            if type(delfile) == "function" then pcall(delfile, cachePath) end
+        end
+    end
+    local src = resolvedCaches.httpGet(url)
+    if type(src) == "string" and #src > 100 and compiles(src) then
+        if type(writefile) == "function" then
+            pcall(writefile, cachePath, src)
+        end
+        return src
+    end
+    return nil
+end
+
+-- If both menu libraries fail to load there is nothing to build the menu with.
+-- Show a small on-screen notice (PlayerGui, which is always writable) instead
+-- of failing completely silently.
+resolvedCaches.showFatal = function(message)
+    pcall(function()
+        local plr = game:GetService("Players").LocalPlayer
+        local parent = plr and plr:FindFirstChildOfClass("PlayerGui")
+        if not parent then return end
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "scammerhook_error"
+        gui.ResetOnSpawn = false
+        gui.DisplayOrder = 1000
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.fromOffset(460, 76)
+        label.Position = UDim2.fromOffset(20, 20)
+        label.BackgroundColor3 = Color3.fromRGB(30, 0, 0)
+        label.BackgroundTransparency = 0.1
+        label.BorderSizePixel = 0
+        label.TextColor3 = Color3.fromRGB(255, 90, 90)
+        label.TextWrapped = true
+        label.Font = Enum.Font.Code
+        label.TextSize = 14
+        label.Text = "scammerhook: " .. tostring(message)
+        label.Parent = gui
+        gui.Parent = parent
+    end)
+end
+
 resolvedCaches.loadLog("unloading previous instance (if any)")
 
-if getgenv().BrutalPvP_Unload then
-    pcall(getgenv().BrutalPvP_Unload)
+if resolvedCaches.getenv().BrutalPvP_Unload then
+    pcall(resolvedCaches.getenv().BrutalPvP_Unload)
 end
 
 -- Detect touch devices before Linoria loads so the library source can be
@@ -28,7 +183,7 @@ resolvedCaches.loadLog("input mode: " .. (resolvedCaches.isMobile and "touch/mob
 -- means every tap is ignored. Rewrite those checks in the fetched source
 -- before loadstring, then inject touch-state helpers at the top of the chunk.
 resolvedCaches.loadLibrarySource = function()
-    local src = game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/Library.lua")
+    local src = resolvedCaches.fetchSource("linoria", "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/Library.lua")
     if type(src) ~= "string" then return src end
 
     -- Linoria's AbsoluteContentSize handlers set the very size that fires the
@@ -105,6 +260,7 @@ resolvedCaches.loadLibrarySource = function()
     -- Some games protect CoreGui, so the unguarded `ScreenGui.Parent = CoreGui`
     -- throws and the fallback menu never injects. Prefer the executor's hidden
     -- UI, then CoreGui, then PlayerGui.
+    src = replaceOnce(src, "ProtectGui(ScreenGui);", "pcall(ProtectGui, ScreenGui);")
     src = replaceOnce(src, "ScreenGui.Parent = CoreGui;", [[do
         local __tnd_parent = nil
         pcall(function()
@@ -569,8 +725,9 @@ resolvedCaches.buildKiwisenseAdapter = function(K)
     end
 
     local function optTable()
-        getgenv().Options = getgenv().Options or {}
-        return getgenv().Options
+        local env = resolvedCaches.getenv()
+        env.Options = env.Options or {}
+        return env.Options
     end
 
     local function gate(flag, cb)
@@ -1031,7 +1188,7 @@ end
 
 local function fetchKiwisense()
     local url = "https://raw.githubusercontent.com/cloudsense-pub/sametlibs/refs/heads/main/Kiwisense/Library.lua"
-    local source = game:HttpGet(url)
+    local source = resolvedCaches.fetchSource("kiwisense", url)
     if type(source) ~= "string" or #source < 1000 then return nil end
     -- Expose Label:SetText so the script's status labels can update.
     source = string.gsub(source,
@@ -1121,18 +1278,60 @@ if not kiwisenseLibrary then
     end)
 end
 
+local kiwisenseAdapter = nil
 if kiwisenseLibrary then
+    local okAdapter, adapter = pcall(resolvedCaches.buildKiwisenseAdapter, kiwisenseLibrary)
+    if okAdapter and adapter then
+        kiwisenseAdapter = adapter
+    else
+        pcall(function()
+            resolvedCaches.loadLog("Kiwisense adapter failed: " .. tostring(adapter))
+        end)
+        kiwisenseLibrary = nil
+    end
+end
+
+if kiwisenseLibrary and kiwisenseAdapter then
     resolvedCaches.usingKiwisense = true
     resolvedCaches.Kiwisense = kiwisenseLibrary
-    resolvedCaches.Library = resolvedCaches.buildKiwisenseAdapter(kiwisenseLibrary)
+    resolvedCaches.Library = kiwisenseAdapter
     resolvedCaches.ThemeManager = nil
     resolvedCaches.SaveManager = nil
     resolvedCaches.loadLog("Kiwisense loaded")
 else
-    resolvedCaches.Library = loadstring(resolvedCaches.loadLibrarySource())()
+    local linoriaSource = resolvedCaches.loadLibrarySource()
+    local linoriaOk, linoriaLib = pcall(function()
+        local chunk = loadstring(linoriaSource)
+        if not chunk then error("loadstring returned nil") end
+        return chunk()
+    end)
+    if not (linoriaOk and type(linoriaLib) == "table") then
+        pcall(function()
+            resolvedCaches.loadLog("Linoria fallback failed: " .. tostring(linoriaLib))
+        end)
+        print("[scammerhook] Menu library could not load here. HTTP or loadstring may be blocked in this game/executor.")
+        pcall(function()
+            resolvedCaches.showFatal("menu library could not load here (HTTP/loadstring blocked by the game or executor)")
+        end)
+        return
+    end
+
+    resolvedCaches.Library = linoriaLib
     resolvedCaches.loadLog("Linoria fallback loaded")
-    resolvedCaches.ThemeManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua"))()
-    resolvedCaches.SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua"))()
+
+    local function loadAddon(cacheName, url)
+        local src = resolvedCaches.fetchSource(cacheName, url)
+        if type(src) ~= "string" then return nil end
+        local ok, addon = pcall(function()
+            local chunk = loadstring(src)
+            if not chunk then return nil end
+            return chunk()
+        end)
+        return ok and addon or nil
+    end
+
+    resolvedCaches.ThemeManager = loadAddon("linoria_thememanager", "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/ThemeManager.lua")
+    resolvedCaches.SaveManager = loadAddon("linoria_savemanager", "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/addons/SaveManager.lua")
 end
 
 resolvedCaches.Players= game:GetService("Players")
@@ -1140,6 +1339,17 @@ resolvedCaches.RunService= game:GetService("RunService")
 resolvedCaches.UserInputService= game:GetService("UserInputService")
 resolvedCaches.TweenService= game:GetService("TweenService")
 resolvedCaches.Camera= workspace.CurrentCamera
+-- If the script is injected before the local character spawns, CurrentCamera
+-- can still be nil. Wait briefly (instead of erroring later and showing no
+-- menu), then cache whatever is available.
+if not resolvedCaches.Camera then
+    local waited = 0
+    while not workspace.CurrentCamera and waited < 10 and not resolvedCaches._unloaded do
+        task.wait(0.1)
+        waited = waited + 0.1
+    end
+    resolvedCaches.Camera = workspace.CurrentCamera
+end
 
 -- Normalise a keypicker value to the "MB1"/"MB2"/key-name strings the combat
 -- code compares against. Works for both Linoria and Kiwisense keypickers.
@@ -1161,7 +1371,24 @@ for _, p in ipairs(resolvedCaches.cachedPlayers) do
     resolvedCaches.playerNameCache[p.Name] = p
 end
 resolvedCaches.LocalPlayer= resolvedCaches.Players.LocalPlayer
-resolvedCaches.loadLog("Roblox services + LocalPlayer ready (" .. tostring(resolvedCaches.LocalPlayer.Name) .. ")")
+-- Same early-inject problem as CurrentCamera: LocalPlayer can be nil for a
+-- moment during join. Wait for it before any .Character / .Name access.
+if not resolvedCaches.LocalPlayer then
+    local waited = 0
+    while not resolvedCaches.Players.LocalPlayer and waited < 15 and not resolvedCaches._unloaded do
+        task.wait(0.1)
+        waited = waited + 0.1
+    end
+    resolvedCaches.LocalPlayer = resolvedCaches.Players.LocalPlayer
+end
+if not resolvedCaches.LocalPlayer then
+    print("[scammerhook] LocalPlayer never became available.")
+    pcall(function()
+        resolvedCaches.showFatal("local player never loaded; wait until you spawn, then inject again")
+    end)
+    return
+end
+resolvedCaches.loadLog("Roblox services + LocalPlayer ready (" .. tostring(resolvedCaches.LocalPlayer and resolvedCaches.LocalPlayer.Name) .. ")")
 
 -- Background FPS unlocker. This is intentionally not a menu toggle: it keeps
 -- the executor's frame cap off for the whole session, re-applying in case the
@@ -1672,7 +1899,7 @@ resolvedCaches.silentLockPos, resolvedCaches.silentLockPart = nil, nil
 resolvedCaches._internalRay = false
 resolvedCaches._internalMouseHit = false
 resolvedCaches.champCache= {}
-resolvedCaches.originalFOV= resolvedCaches.Camera.FieldOfView
+resolvedCaches.originalFOV= resolvedCaches.Camera and resolvedCaches.Camera.FieldOfView or 70
 resolvedCaches.detectedGame= "Unknown"
 resolvedCaches.rayCastOriginTol= 20
 resolvedCaches.framebreakAim= nil
@@ -2207,6 +2434,17 @@ function resolvedCaches.updateMenuCursor()
         end
     end
 end
+
+-- Bind immediately (not after all the UI is built) so the cursor unlocks even
+-- if a later setup step errors. Runs last in the frame to beat shift-lock.
+pcall(function()
+    resolvedCaches.CURSOR_STEP_NAME = "BrutalPvP_MenuCursor"
+    resolvedCaches.RunService:BindToRenderStep(
+        resolvedCaches.CURSOR_STEP_NAME,
+        Enum.RenderPriority.Last.Value + 5,
+        function() pcall(resolvedCaches.updateMenuCursor) end
+    )
+end)
 
 resolvedCaches.mouseLockedToCenter = function()
     -- Jailbird is a locked-crosshair FPS. Its camera script does not always
@@ -3710,9 +3948,11 @@ resolvedCaches.Players.PlayerRemoving:Connect(function(plr)
     end
 end)
 
-resolvedCaches.selfCharAddedConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
-    clearSelfChams()
-end)
+if resolvedCaches.LocalPlayer then
+    resolvedCaches.selfCharAddedConn= resolvedCaches.LocalPlayer.CharacterAdded:Connect(function()
+        clearSelfChams()
+    end)
+end
 
 resolvedCaches.visibilityRaycastParams= RaycastParams.new()
 resolvedCaches.visibilityRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -8127,7 +8367,10 @@ function resolvedCaches.checkAutoLoadGameChange()
 
     task.spawn(function()
         task.wait(0.35)
-        pcall(function() if getgenv().BrutalPvP_Unload then getgenv().BrutalPvP_Unload() end end)
+        pcall(function()
+            local env = resolvedCaches.getenv()
+            if env.BrutalPvP_Unload then env.BrutalPvP_Unload() end
+        end)
         task.wait(0.1)
         local ok, err = pcall(function() loadstring(source)() end)
         if not ok then
@@ -8197,7 +8440,10 @@ local function teleportSnapshotPath()
     if resolvedCaches.usingKiwisense then
         return resolvedCaches.Kiwisense.Folders.Directory .. "/_TeleportSnapshot.json"
     end
-    return resolvedCaches.SaveManager.Folder .. "/settings/_TeleportSnapshot.json"
+    if resolvedCaches.SaveManager then
+        return resolvedCaches.SaveManager.Folder .. "/settings/_TeleportSnapshot.json"
+    end
+    return "BrutalPvP/settings/_TeleportSnapshot.json"
 end
 
 local function updateTeleportSnapshot()
@@ -8335,13 +8581,66 @@ task.spawn(function()
 end)
 resolvedCaches.loadLog("game detection started (background retries)")
 
-resolvedCaches.Window= resolvedCaches.Library:CreateWindow({
-    Title = "scammerhook.lmao",
-    Center = true,
-    AutoShow = true,
-    TabPadding = 8,
-    MenuFadeTime = 0.2,
-})
+local okWindow, windowResult = pcall(function()
+    return resolvedCaches.Library:CreateWindow({
+        Title = "scammerhook.lmao",
+        Center = true,
+        AutoShow = true,
+        TabPadding = 8,
+        MenuFadeTime = 0.2,
+    })
+end)
+if not (okWindow and windowResult) then
+    pcall(function()
+        resolvedCaches.loadLog("window creation failed: " .. tostring(windowResult))
+    end)
+    print("[scammerhook] Menu window failed to build: " .. tostring(windowResult))
+    pcall(function()
+        resolvedCaches.showFatal("menu window failed to build: " .. tostring(windowResult))
+    end)
+    return
+end
+resolvedCaches.Window = windowResult
+
+-- Some games stack their own full-screen UIs above the library's default
+-- DisplayOrder, so the menu opened but sat hidden behind them. Raise the menu
+-- container above game UI and make sure it is enabled.
+pcall(function()
+    local gui = nil
+    if resolvedCaches.usingKiwisense then
+        local holder = resolvedCaches.Kiwisense and resolvedCaches.Kiwisense.Holder
+        gui = holder and holder.Instance or nil
+    else
+        local lib = resolvedCaches.Library
+        gui = lib and lib.ScreenGui or nil
+    end
+    if gui then
+        gui.DisplayOrder = 999
+        gui.Enabled = true
+    end
+end)
+
+-- Apply the configured menu key immediately instead of waiting until the key
+-- picker is registered much later. If an unrelated UI step errors in between,
+-- the menu can still be reopened with the user's key.
+if resolvedCaches.usingKiwisense then
+    pcall(function()
+        local name = tostring(resolvedCaches.Config.Settings.MenuToggleKey or "RightControl")
+        name = string.gsub(name, "^Enum%.KeyCode%.", "")
+        name = string.gsub(name, "^Enum%.UserInputType%.", "")
+        local mapped
+        if name == "MB1" or name == "MouseButton1" then
+            mapped = "Enum.UserInputType.MouseButton1"
+        elseif name == "MB2" or name == "MouseButton2" then
+            mapped = "Enum.UserInputType.MouseButton2"
+        elseif name == "" or name == "None" then
+            mapped = "Enum.KeyCode.Z"
+        else
+            mapped = "Enum.KeyCode." .. name
+        end
+        resolvedCaches.Kiwisense.MenuKeybind = mapped
+    end)
+end
 
 -- Force the Kiwisense HUD ScreenGui to exist before the menu builds its tabs,
 -- so the target HUD / ESP layering is stable from the first frame.
@@ -10058,7 +10357,10 @@ resolvedCaches.GameInfoBox:AddLabel("PlaceId: " .. tostring(game.PlaceId))
 resolvedCaches.MenuBox= resolvedCaches.Tabs.Config:AddLeftGroupbox("Menu")
 resolvedCaches.MenuBox:AddButton({
     Text = "Unload",
-    Func = function() getgenv().BrutalPvP_Unload() end,
+    Func = function()
+        local env = resolvedCaches.getenv()
+        if env.BrutalPvP_Unload then env.BrutalPvP_Unload() end
+    end,
 })
 resolvedCaches.MenuBox:AddButton({
     Text = "Delete Saved Config",
@@ -10351,26 +10653,30 @@ if resolvedCaches.usingKiwisense then
         end
     end)
 else
-    resolvedCaches.SaveManager:SetLibrary(resolvedCaches.Library)
-    resolvedCaches.ThemeManager:SetLibrary(resolvedCaches.Library)
-    resolvedCaches.SaveManager:IgnoreThemeSettings()
-    resolvedCaches.SaveManager:SetFolder("BrutalPvP")
-    resolvedCaches.ThemeManager:SetFolder("BrutalPvP")
-    resolvedCaches.SaveManager:BuildConfigSection(resolvedCaches.Tabs.Config)
+    local save = resolvedCaches.SaveManager
+    local theme = resolvedCaches.ThemeManager
+    if save and theme then
+        save:SetLibrary(resolvedCaches.Library)
+        theme:SetLibrary(resolvedCaches.Library)
+        save:IgnoreThemeSettings()
+        save:SetFolder("BrutalPvP")
+        theme:SetFolder("BrutalPvP")
+        save:BuildConfigSection(resolvedCaches.Tabs.Config)
 
-    resolvedCaches.ThemeManager.BuiltInThemes["Black & White"] = { 9, {
-        FontColor       = "ffffff",
-        MainColor       = "0d0d0d",
-        AccentColor     = "e6e6e6",
-        BackgroundColor = "000000",
-        OutlineColor    = "2e2e2e",
-    } }
+        theme.BuiltInThemes["Black & White"] = { 9, {
+            FontColor       = "ffffff",
+            MainColor       = "0d0d0d",
+            AccentColor     = "e6e6e6",
+            BackgroundColor = "000000",
+            OutlineColor    = "2e2e2e",
+        } }
 
-    resolvedCaches.ThemeManager:ApplyToTab(resolvedCaches.Tabs.Config)
+        theme:ApplyToTab(resolvedCaches.Tabs.Config)
 
-    pcall(function() Options.ThemeManager_ThemeList:SetValue("Black & White") end)
+        pcall(function() Options.ThemeManager_ThemeList:SetValue("Black & White") end)
 
-    resolvedCaches.SaveManager:LoadAutoloadConfig()
+        save:LoadAutoloadConfig()
+    end
 end
 
 if isfile and isfile(teleportSnapshotPath()) then
@@ -10664,14 +10970,6 @@ resolvedCaches.RunService:BindToRenderStep(
     Enum.RenderPriority.Camera.Value + 2,
     function() safeStep("updateCameraStretch", updateCameraStretch) end
 )
--- Runs after Last so it overrides shift-lock / FPS camera scripts, which force
--- LockCenter every frame. Keeps the menu clickable in locked-crosshair games.
-resolvedCaches.CURSOR_STEP_NAME = "BrutalPvP_MenuCursor"
-resolvedCaches.RunService:BindToRenderStep(
-    resolvedCaches.CURSOR_STEP_NAME,
-    Enum.RenderPriority.Last.Value + 5,
-    function() safeStep("updateMenuCursor", resolvedCaches.updateMenuCursor) end
-)
 resolvedCaches.loadLog("render loop + anti-aim + flick bot bound")
 
 attachAura()
@@ -10828,5 +11126,5 @@ local function Unload()
     pcall(function() if resolvedCaches.mobileGui then resolvedCaches.mobileGui:Destroy() end end)
 end
 
-getgenv().BrutalPvP_Unload = Unload
+resolvedCaches.getenv().BrutalPvP_Unload = Unload
 resolvedCaches.loadLog("READY - all systems loaded")
